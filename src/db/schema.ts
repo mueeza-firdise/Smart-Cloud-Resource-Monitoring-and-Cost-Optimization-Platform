@@ -1,5 +1,6 @@
 import {relations} from 'drizzle-orm';
 import {
+  boolean,
   doublePrecision,
   integer,
   pgTable,
@@ -106,6 +107,59 @@ export const chatMessages = pgTable('chat_messages', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const documentAnalyses = pgTable('document_analyses', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, {onDelete: 'cascade'})
+    .notNull(),
+  fileName: text('file_name').notNull(),
+  mimeType: text('mime_type').notNull(),
+  fileSizeBytes: integer('file_size_bytes').notNull(),
+  prompt: text('prompt').notNull(),
+  summary: text('summary').notNull(),
+  keyPointsJson: text('key_points_json').notNull(),
+  structuredDataJson: text('structured_data_json').notNull(),
+  answer: text('answer').notNull(),
+  model: text('model').notNull().default('gemini-4-hydrogen'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const alertRules = pgTable('alert_rules', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, {onDelete: 'cascade'})
+    .notNull(),
+  name: text('name').notNull(),
+  metric: text('metric').notNull(),
+  thresholdPercent: doublePrecision('threshold_percent').notNull(),
+  channel: text('channel').notNull(),
+  target: text('target').notNull(),
+  enabled: boolean('enabled').notNull().default(true),
+  cooldownMinutes: integer('cooldown_minutes').notNull().default(5),
+  lastTriggeredAt: timestamp('last_triggered_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const alertDeliveries = pgTable('alert_deliveries', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, {onDelete: 'cascade'})
+    .notNull(),
+  ruleId: integer('rule_id')
+    .references(() => alertRules.id, {onDelete: 'cascade'})
+    .notNull(),
+  ruleName: text('rule_name').notNull(),
+  metric: text('metric').notNull(),
+  measuredValue: doublePrecision('measured_value').notNull(),
+  thresholdPercent: doublePrecision('threshold_percent').notNull(),
+  channel: text('channel').notNull(),
+  target: text('target').notNull(),
+  status: text('status').notNull(),
+  responseDetail: text('response_detail').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({many, one}) => ({
   resourceLogs: many(resourceLogs),
   predictions: many(predictions),
@@ -113,6 +167,9 @@ export const usersRelations = relations(users, ({many, one}) => ({
   scalingHistory: many(scalingHistory),
   scalingConfig: one(scalingConfig),
   chatMessages: many(chatMessages),
+  documentAnalyses: many(documentAnalyses),
+  alertRules: many(alertRules),
+  alertDeliveries: many(alertDeliveries),
 }));
 
 export const resourceLogsRelations = relations(resourceLogs, ({one}) => ({
@@ -137,4 +194,18 @@ export const scalingConfigRelations = relations(scalingConfig, ({one}) => ({
 
 export const chatMessagesRelations = relations(chatMessages, ({one}) => ({
   user: one(users, {fields: [chatMessages.userId], references: [users.id]}),
+}));
+
+export const documentAnalysesRelations = relations(documentAnalyses, ({one}) => ({
+  user: one(users, {fields: [documentAnalyses.userId], references: [users.id]}),
+}));
+
+export const alertRulesRelations = relations(alertRules, ({one, many}) => ({
+  user: one(users, {fields: [alertRules.userId], references: [users.id]}),
+  deliveries: many(alertDeliveries),
+}));
+
+export const alertDeliveriesRelations = relations(alertDeliveries, ({one}) => ({
+  user: one(users, {fields: [alertDeliveries.userId], references: [users.id]}),
+  rule: one(alertRules, {fields: [alertDeliveries.ruleId], references: [alertRules.id]}),
 }));

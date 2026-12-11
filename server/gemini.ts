@@ -1,8 +1,11 @@
 import {
+  createPartFromUri,
   GoogleGenAI,
   ThinkingLevel,
+  Type,
   type Content,
   type GenerateContentResponse,
+  type Part,
 } from '@google/genai';
 import type {
   CostHistoryRecord,
@@ -13,7 +16,7 @@ import type {
 } from './db.ts';
 import type {ProactiveForecastSummary, TrainedLinearRegressionModel} from './ml.ts';
 
-export type SupportedGeminiModel = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+export type SupportedGeminiModel = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 
 export interface GroundingSource {
   uri: string;
@@ -43,10 +46,13 @@ export interface FormattedGeminiError {
 
 const ALLOWED_MODELS = new Set<SupportedGeminiModel>([
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ]);
 
 export function resolveSupportedModel(requested?: unknown): SupportedGeminiModel {
+  if (requested === 'gemini-3.1-flash-lite') {
+    return 'gemini-3.5-flash-lite';
+  }
   if (typeof requested === 'string' && ALLOWED_MODELS.has(requested as SupportedGeminiModel)) {
     return requested as SupportedGeminiModel;
   }
@@ -365,7 +371,7 @@ export async function streamClusterAssistantReply(params: {
     const status = extractApiStatus(err);
     // If standard (non-search) Gemini 4 Hydrogen is overloaded/throttled, fall back to Flash Lite
     if (!useSearch && primaryModel === 'gemini-4-hydrogen' && (status === 503 || status === 429)) {
-      return await withTransientRetry(() => attemptStream('gemini-3.1-flash-lite', false));
+      return await withTransientRetry(() => attemptStream('gemini-3.5-flash-lite', false));
     }
     throw err;
   }
@@ -418,7 +424,7 @@ export async function fetchLiveCloudBenchmark(
   } catch (err: unknown) {
     // Only if standard (non-search) mode hits 503 high demand on hydrogen, fall back to flash-lite cleanly
     if (!useSearch && extractApiStatus(err) === 503) {
-      usedModel = 'gemini-3.1-flash-lite';
+      usedModel = 'gemini-3.5-flash-lite';
       response = await ai.models.generateContent({
         model: usedModel,
         contents: prompt,
@@ -450,4 +456,203 @@ export async function fetchLiveCloudBenchmark(
     model: usedModel,
     generatedAt: new Date().toISOString(),
   };
+}
+
+export const SUPPORTED_DOCUMENT_MIME_TYPES: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+export interface AnalyzedDocumentStructuredField {
+  section: string;
+  field: string;
+  value: string;
+}
+
+export interface DocumentAnalysisResult {
+  summary: string;
+  keyPoints: string[];
+  structuredData: AnalyzedDocumentStructuredField[];
+  answer: string;
+  model: SupportedGeminiModel;
+}
+
+const INLINE_DOC_MAX_BYTES = 15 * 1024 * 1024;
+
+export async function analyzeUploadedDocument(params: {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+  prompt: string;
+}): Promise<DocumentAnalysisResult> {
+  const ai = getGenAIClient();
+  const cleanBase64 = params.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+  const buffer = Buffer.from(cleanBase64, 'base64');
+
+  if (!buffer.length) {
+    throw new Error('Uploaded file is empty or could not be decoded.');
+  }
+
+  let uploadedFileName: string | undefined;
+  let filePart: Part;
+
+  try {
+    if (buffer.byteLength <= INLINE_DOC_MAX_BYTES) {
+      filePart = {
+        inlineData: {
+          mimeType: params.mimeType,
+          data: cleanBase64,
+        },
+      };
+    } else {
+      const uploaded = await ai.files.upload({
+        file: new Blob([buffer], {type: params.mimeType}),
+        config: {
+          mimeType: params.mimeType,
+          displayName: params.fileName,
+        },
+      });
+      uploadedFileName = uploaded.name;
+
+      let activeUri = uploaded.uri;
+      let activeMime = uploaded.mimeType || params.mimeType;
+      let state = uploaded.state;
+      let attempts = 0;
+
+      while (state === 'PROCESSING' && uploadedFileName && attempts < 10) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const refreshed = await ai.files.get({name: uploadedFileName});
+        state = refreshed.state;
+        activeUri = refreshed.uri ?? activeUri;
+        activeMime = refreshed.mimeType || activeMime;
+        attempts += 1;
+      }
+
+      if (!activeUri || state === 'FAILED') {
+        throw new Error('Document upload processing failed before analysis.');
+      }
+
+      filePart = createPartFromUri(activeUri, activeMime);
+    }
+
+    const userPrompt = [
+      `Analyze the attached document "${params.fileName}" (${params.mimeType}).`,
+      `User question / instruction: ${params.prompt}`,
+      'Return grounded JSON strictly based on the contents of the uploaded file:',
+      '- summary: concise executive overview (2-4 sentences).',
+      '- keyPoints: 4-8 crisp factual takeaways directly observed in the document.',
+      '- structuredData: extracted metrics, SLA figures, line items, dates, counts, or entities as { section, field, value } entries (up to 25 most important rows; omit empty placeholders).',
+      '- answer: clear, thorough Markdown answer directly addressing the user question/instruction with exact values/quotes from the document.',
+    ].join('\n');
+
+    const runAnalysis = async (targetModel: SupportedGeminiModel) => {
+      return await ai.models.generateContent({
+        model: targetModel,
+        contents: [filePart, {text: userPrompt}],
+        config: {
+          systemInstruction:
+            'You are a precision technical and financial document analyst. Extract strictly grounded facts from the attached file without fabricating missing values.',
+          thinkingConfig:
+            targetModel === 'gemini-4-hydrogen'
+              ? {thinkingLevel: ThinkingLevel.LOW}
+              : {thinkingLevel: ThinkingLevel.MINIMAL},
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: {type: Type.STRING},
+              keyPoints: {
+                type: Type.ARRAY,
+                items: {type: Type.STRING},
+              },
+              structuredData: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    section: {type: Type.STRING},
+                    field: {type: Type.STRING},
+                    value: {type: Type.STRING},
+                  },
+                  required: ['section', 'field', 'value'],
+                },
+              },
+              answer: {type: Type.STRING},
+            },
+            required: ['summary', 'keyPoints', 'structuredData', 'answer'],
+          },
+        },
+      });
+    };
+
+    let effectiveModel: SupportedGeminiModel = 'gemini-4-hydrogen';
+    let response: GenerateContentResponse;
+    try {
+      response = await withTransientRetry(() => runAnalysis('gemini-4-hydrogen'));
+    } catch (err: unknown) {
+      const status = extractApiStatus(err);
+      if (status === 503 || status === 429) {
+        effectiveModel = 'gemini-3.5-flash-lite';
+        response = await withTransientRetry(() => runAnalysis('gemini-3.5-flash-lite'));
+      } else {
+        throw err;
+      }
+    }
+
+    const rawText = extractVisibleText(response).trim();
+    if (!rawText) {
+      throw new Error('Gemini returned an empty analysis response. Please retry.');
+    }
+
+    let parsed: Partial<{
+      summary: string;
+      keyPoints: unknown[];
+      structuredData: unknown[];
+      answer: string;
+    }>;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = {
+        summary: rawText.slice(0, 400),
+        keyPoints: [],
+        structuredData: [],
+        answer: rawText,
+      };
+    }
+
+    const keyPoints = Array.isArray(parsed.keyPoints)
+      ? parsed.keyPoints
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim())
+      : [];
+
+    const structuredData: AnalyzedDocumentStructuredField[] = Array.isArray(parsed.structuredData)
+      ? parsed.structuredData
+          .filter(
+            (row): row is Record<string, unknown> =>
+              Boolean(row) && typeof row === 'object',
+          )
+          .map((row) => ({
+            section: String(row.section ?? 'General').trim() || 'General',
+            field: String(row.field ?? 'Field').trim() || 'Field',
+            value: String(row.value ?? '').trim(),
+          }))
+          .filter((row) => row.value.length > 0)
+      : [];
+
+    return {
+      summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : 'Document analyzed.',
+      keyPoints,
+      structuredData,
+      answer: typeof parsed.answer === 'string' && parsed.answer.trim() ? parsed.answer.trim() : 'Analysis completed.',
+      model: effectiveModel,
+    };
+  } finally {
+    if (uploadedFileName) {
+      await ai.files.delete({name: uploadedFileName}).catch(() => undefined);
+    }
+  }
 }

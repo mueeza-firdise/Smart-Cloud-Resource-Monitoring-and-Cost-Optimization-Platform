@@ -1,8 +1,11 @@
 import {and, desc, eq} from 'drizzle-orm';
 import {db} from './index.ts';
 import {
+  alertDeliveries,
+  alertRules,
   chatMessages,
   costHistory,
+  documentAnalyses,
   predictions,
   resourceLogs,
   scalingConfig,
@@ -16,6 +19,11 @@ import type {
   ScalingHistoryRecord,
 } from '../../server/db.ts';
 import {formatTimestamp} from '../../server/db.ts';
+
+function clampLimit(limit: number, max = 100): number {
+  if (!Number.isFinite(limit)) return 24;
+  return Math.max(1, Math.min(max, Math.floor(limit)));
+}
 
 const DEFAULT_CONFIG: Omit<ScalingConfigRecord, 'updatedAt'> = {
   scaleDownLow: 20,
@@ -126,7 +134,7 @@ export async function getUserDashboardHistory(userId: number, limit = 24): Promi
 }> {
   try {
     await ensureUserWorkspaceSeeded(userId);
-    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const safeLimit = clampLimit(limit, 100);
 
     const [resRows, predRows, costRows, scaleRows] = await Promise.all([
       db
@@ -347,7 +355,7 @@ export async function getChatHistory(userId: number, sessionId = 'default', limi
       .from(chatMessages)
       .where(and(eq(chatMessages.userId, userId), eq(chatMessages.sessionId, sessionId)))
       .orderBy(desc(chatMessages.id))
-      .limit(limit);
+      .limit(clampLimit(limit, 100));
     return rows.reverse();
   } catch (error) {
     console.error('Failed to load chat history:', error);
@@ -393,3 +401,231 @@ export async function clearChatHistory(userId: number, sessionId = 'default') {
     throw new Error('Failed to clear chat history.', {cause: error});
   }
 }
+
+export async function getDocumentAnalyses(userId: number, limit = 20) {
+  try {
+    return await db
+      .select()
+      .from(documentAnalyses)
+      .where(eq(documentAnalyses.userId, userId))
+      .orderBy(desc(documentAnalyses.id))
+      .limit(clampLimit(limit, 50));
+  } catch (error) {
+    console.error('Failed to load document analyses:', error);
+    throw new Error('Failed to load document analysis history.', {cause: error});
+  }
+}
+
+export async function saveDocumentAnalysis(
+  userId: number,
+  params: {
+    fileName: string;
+    mimeType: string;
+    fileSizeBytes: number;
+    prompt: string;
+    summary: string;
+    keyPointsJson: string;
+    structuredDataJson: string;
+    answer: string;
+    model: string;
+  },
+) {
+  try {
+    const [inserted] = await db
+      .insert(documentAnalyses)
+      .values({
+        userId,
+        fileName: params.fileName,
+        mimeType: params.mimeType,
+        fileSizeBytes: params.fileSizeBytes,
+        prompt: params.prompt,
+        summary: params.summary,
+        keyPointsJson: params.keyPointsJson,
+        structuredDataJson: params.structuredDataJson,
+        answer: params.answer,
+        model: params.model,
+      })
+      .returning();
+    return inserted;
+  } catch (error) {
+    console.error('Failed to persist document analysis:', error);
+    throw new Error('Failed to store document analysis.', {cause: error});
+  }
+}
+
+export async function deleteDocumentAnalysis(userId: number, docId: number): Promise<boolean> {
+  try {
+    const deleted = await db
+      .delete(documentAnalyses)
+      .where(and(eq(documentAnalyses.userId, userId), eq(documentAnalyses.id, docId)))
+      .returning({id: documentAnalyses.id});
+    return deleted.length > 0;
+  } catch (error) {
+    console.error('Failed to delete document analysis:', error);
+    throw new Error('Failed to delete document analysis.', {cause: error});
+  }
+}
+
+export async function getAlertRules(userId: number) {
+  try {
+    return await db
+      .select()
+      .from(alertRules)
+      .where(eq(alertRules.userId, userId))
+      .orderBy(desc(alertRules.id));
+  } catch (error) {
+    console.error('Failed to load alert rules:', error);
+    throw new Error('Failed to load alert notification rules.', {cause: error});
+  }
+}
+
+export async function getAlertRuleById(userId: number, ruleId: number) {
+  try {
+    const [rule] = await db
+      .select()
+      .from(alertRules)
+      .where(and(eq(alertRules.userId, userId), eq(alertRules.id, ruleId)));
+    return rule ?? null;
+  } catch (error) {
+    console.error('Failed to load alert rule:', error);
+    throw new Error('Failed to load alert rule.', {cause: error});
+  }
+}
+
+export async function createAlertRule(
+  userId: number,
+  input: {
+    name: string;
+    metric: 'cpu' | 'ram';
+    thresholdPercent: number;
+    channel: 'email' | 'webhook';
+    target: string;
+    enabled: boolean;
+    cooldownMinutes: number;
+  },
+) {
+  try {
+    const [created] = await db
+      .insert(alertRules)
+      .values({
+        userId,
+        name: input.name,
+        metric: input.metric,
+        thresholdPercent: input.thresholdPercent,
+        channel: input.channel,
+        target: input.target,
+        enabled: input.enabled,
+        cooldownMinutes: input.cooldownMinutes,
+      })
+      .returning();
+    return created;
+  } catch (error) {
+    console.error('Failed to create alert rule:', error);
+    throw new Error('Failed to save alert notification rule.', {cause: error});
+  }
+}
+
+export async function updateAlertRule(
+  userId: number,
+  ruleId: number,
+  patch: Partial<{
+    name: string;
+    metric: 'cpu' | 'ram';
+    thresholdPercent: number;
+    channel: 'email' | 'webhook';
+    target: string;
+    enabled: boolean;
+    cooldownMinutes: number;
+  }>,
+) {
+  try {
+    const [updated] = await db
+      .update(alertRules)
+      .set({
+        ...patch,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(alertRules.userId, userId), eq(alertRules.id, ruleId)))
+      .returning();
+    return updated ?? null;
+  } catch (error) {
+    console.error('Failed to update alert rule:', error);
+    throw new Error('Failed to update alert notification rule.', {cause: error});
+  }
+}
+
+export async function markAlertRuleTriggered(userId: number, ruleId: number) {
+  try {
+    await db
+      .update(alertRules)
+      .set({lastTriggeredAt: new Date()})
+      .where(and(eq(alertRules.userId, userId), eq(alertRules.id, ruleId)));
+  } catch (error) {
+    console.error('Failed to update alert rule trigger timestamp:', error);
+  }
+}
+
+export async function deleteAlertRule(userId: number, ruleId: number) {
+  try {
+    const deleted = await db
+      .delete(alertRules)
+      .where(and(eq(alertRules.userId, userId), eq(alertRules.id, ruleId)))
+      .returning({id: alertRules.id});
+    return deleted.length > 0;
+  } catch (error) {
+    console.error('Failed to delete alert rule:', error);
+    throw new Error('Failed to delete alert notification rule.', {cause: error});
+  }
+}
+
+export async function getAlertDeliveries(userId: number, limit = 25) {
+  try {
+    return await db
+      .select()
+      .from(alertDeliveries)
+      .where(eq(alertDeliveries.userId, userId))
+      .orderBy(desc(alertDeliveries.id))
+      .limit(clampLimit(limit, 50));
+  } catch (error) {
+    console.error('Failed to load alert delivery history:', error);
+    throw new Error('Failed to load alert delivery log.', {cause: error});
+  }
+}
+
+export async function recordAlertDelivery(
+  userId: number,
+  input: {
+    ruleId: number;
+    ruleName: string;
+    metric: 'cpu' | 'ram';
+    measuredValue: number;
+    thresholdPercent: number;
+    channel: 'email' | 'webhook';
+    target: string;
+    status: 'delivered' | 'recorded' | 'failed';
+    responseDetail: string;
+  },
+) {
+  try {
+    const [inserted] = await db
+      .insert(alertDeliveries)
+      .values({
+        userId,
+        ruleId: input.ruleId,
+        ruleName: input.ruleName,
+        metric: input.metric,
+        measuredValue: input.measuredValue,
+        thresholdPercent: input.thresholdPercent,
+        channel: input.channel,
+        target: input.target,
+        status: input.status,
+        responseDetail: input.responseDetail,
+      })
+      .returning();
+    return inserted;
+  } catch (error) {
+    console.error('Failed to log alert delivery:', error);
+    throw new Error('Failed to record alert delivery.', {cause: error});
+  }
+}
+

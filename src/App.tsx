@@ -11,6 +11,7 @@ import {
   Download,
   ExternalLink,
   FileCode2,
+  FileSpreadsheet,
   FileText,
   Globe,
   HardDrive,
@@ -28,11 +29,13 @@ import {
   X,
 } from 'lucide-react';
 import {Cluster3DView} from './components/Cluster3DView';
+import {DocumentAnalysisView} from './components/DocumentAnalysisView';
 import {GeminiAssistantView} from './components/GeminiAssistantView';
 import {LoginView} from './components/LoginView';
 import {MarkdownContent} from './components/MarkdownContent';
 import {ModelDatasetView} from './components/ModelDatasetView';
 import {OverviewSparkline} from './components/OverviewSparkline';
+import {PredictiveAlertsToast} from './components/PredictiveAlertsToast';
 import {ProactiveBreachBanner} from './components/ProactiveBreachBanner';
 import {ProjectBlueprintView} from './components/ProjectBlueprintView';
 import {ReportView} from './components/ReportView';
@@ -47,6 +50,7 @@ import {
   subscribeUserSnapshots,
 } from './lib/firestoreStore';
 import type {
+  AlertDeliveryItem,
   AuthenticatedUser,
   CloudBenchmarkResult,
   DashboardHistory,
@@ -56,7 +60,14 @@ import type {
   TrainedModelInfo,
 } from './types';
 
-type NavTab = 'dashboard' | 'cluster3d' | 'ml' | 'assistant' | 'report' | 'blueprint';
+type NavTab =
+  | 'dashboard'
+  | 'cluster3d'
+  | 'ml'
+  | 'assistant'
+  | 'documents'
+  | 'report'
+  | 'blueprint';
 
 const DEFAULT_SCALING_CONFIG: ScalingConfig = {
   scaleDownLow: 20,
@@ -122,6 +133,7 @@ export default function App() {
   const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
   const [benchmarkCanFallback, setBenchmarkCanFallback] = useState(false);
   const [dismissedBreachKey, setDismissedBreachKey] = useState<string | null>(null);
+  const [dismissedToastKey, setDismissedToastKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const proactiveForecast = useMemo(
@@ -249,8 +261,20 @@ export default function App() {
         return;
       }
       setHistory(data.history);
-      if (Array.isArray(data.recommendations)) {
-        setRecommendations(data.recommendations);
+      const baseRecs: string[] = Array.isArray(data.recommendations)
+        ? data.recommendations
+        : [];
+      const triggeredAlerts: AlertDeliveryItem[] = Array.isArray(data.triggeredAlerts)
+        ? data.triggeredAlerts
+        : [];
+      if (triggeredAlerts.length > 0) {
+        const alertLines = triggeredAlerts.map(
+          (a) =>
+            `Custom Alert "${a.ruleName}": ${a.metric === 'ram' ? 'Memory' : 'CPU'} ${a.measuredValue.toFixed(1)}% > ${a.thresholdPercent}% (${a.channel} · ${a.status})`,
+        );
+        setRecommendations([...alertLines, ...baseRecs]);
+      } else {
+        setRecommendations(baseRecs);
       }
     } catch {
       setErrorMsg('Network error during simulation.');
@@ -412,6 +436,7 @@ export default function App() {
     {id: 'cluster3d', label: '3D Cluster', icon: Box},
     {id: 'ml', label: 'ML & Thresholds', icon: Database},
     {id: 'assistant', label: 'AI Assistant', icon: MessageSquareText},
+    {id: 'documents', label: 'Doc Analyzer', icon: FileSpreadsheet},
     {id: 'report', label: 'Executive Report', icon: FileText},
     {id: 'blueprint', label: 'Flask Source', icon: FileCode2},
   ];
@@ -578,6 +603,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setDismissedBreachKey(null);
+                  setDismissedToastKey(null);
                   setActiveTab('dashboard');
                 }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
@@ -627,6 +653,17 @@ export default function App() {
               dismissedKey={dismissedBreachKey}
               currentKey={breachFingerprint}
               onDismiss={(key) => setDismissedBreachKey(key)}
+              onInspectThresholds={() => setActiveTab('ml')}
+              onOpenAssistant={() => setActiveTab('assistant')}
+            />
+          )}
+
+          {history && (
+            <PredictiveAlertsToast
+              forecast={proactiveForecast}
+              dismissedKey={dismissedToastKey}
+              currentKey={breachFingerprint}
+              onDismiss={(key) => setDismissedToastKey(key)}
               onInspectThresholds={() => setActiveTab('ml')}
               onOpenAssistant={() => setActiveTab('assistant')}
             />
@@ -1257,7 +1294,9 @@ export default function App() {
             <ModelDatasetView
               model={model}
               token={token}
+              getFreshToken={() => firebaseUser.getIdToken()}
               userUid={firebaseUser.uid}
+              userEmail={user.email}
               scalingConfig={scalingConfig}
               onConfigUpdated={setScalingConfig}
               resourceLogs={history?.resource_logs ?? []}
@@ -1276,6 +1315,13 @@ export default function App() {
               latestCost={latestCost}
               scalingConfig={scalingConfig}
               proactiveForecast={proactiveForecast}
+            />
+          )}
+
+          {activeTab === 'documents' && (
+            <DocumentAnalysisView
+              token={token}
+              getFreshToken={() => firebaseUser.getIdToken()}
             />
           )}
 

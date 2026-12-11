@@ -61,8 +61,8 @@ export function ProactiveBreachBanner({
                 }`}
               >
                 {isCritical
-                  ? 'Critical 3-Step CPU Breach Warning'
-                  : 'Proactive Scale-Up High Breach Warning'}
+                  ? 'Predictive Alerts · Critical 3-Step CPU Breach'
+                  : 'Predictive Alerts · Scale-Up High Breach Warning'}
               </h2>
               <span
                 className={`text-xs font-mono tabular-nums font-semibold ${

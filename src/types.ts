@@ -163,3 +163,56 @@ export interface ProactiveForecastSummary {
   severity: 'none' | 'warning' | 'critical';
   steps: ForecastStepPoint[];
 }
+
+export interface DocumentStructuredField {
+  section: string;
+  field: string;
+  value: string;
+}
+
+export interface DocumentAnalysisItem {
+  id: number;
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  prompt: string;
+  summary: string;
+  keyPoints: string[];
+  structuredData: DocumentStructuredField[];
+  answer: string;
+  model: string;
+  createdAt: string;
+}
+
+export type AlertRuleMetric = 'cpu' | 'ram';
+export type AlertRuleChannel = 'email' | 'webhook';
+export type AlertDeliveryStatus = 'delivered' | 'recorded' | 'failed';
+
+export interface AlertRuleItem {
+  id: number;
+  name: string;
+  metric: AlertRuleMetric;
+  thresholdPercent: number;
+  channel: AlertRuleChannel;
+  target: string;
+  enabled: boolean;
+  cooldownMinutes: number;
+  lastTriggeredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AlertDeliveryItem {
+  id: number;
+  ruleId: number;
+  ruleName: string;
+  metric: AlertRuleMetric;
+  measuredValue: number;
+  thresholdPercent: number;
+  channel: AlertRuleChannel;
+  target: string;
+  status: AlertDeliveryStatus;
+  responseDetail: string;
+  createdAt: string;
+}
+

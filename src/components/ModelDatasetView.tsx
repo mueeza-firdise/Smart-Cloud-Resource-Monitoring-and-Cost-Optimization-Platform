@@ -1,5 +1,6 @@
 import {useEffect, useState} from 'react';
 import {BookmarkPlus, RotateCcw, Save, SlidersHorizontal, Trash2} from 'lucide-react';
+import {AlertRuleBuilder} from './AlertRuleBuilder';
 import {ThresholdImpactChart} from './ThresholdImpactChart';
 import {deleteScalingPreset, saveScalingPreset} from '../lib/firestoreStore';
 import type {
@@ -13,7 +14,9 @@ import type {
 interface ModelDatasetViewProps {
   model: TrainedModelInfo | null;
   token: string;
+  getFreshToken?: () => Promise<string | null>;
   userUid: string;
+  userEmail: string;
   scalingConfig: ScalingConfig;
   onConfigUpdated: (updated: ScalingConfig) => void;
   resourceLogs: ResourceLog[];
@@ -34,7 +37,9 @@ const DEFAULT_CONFIG: ScalingConfig = {
 export function ModelDatasetView({
   model,
   token,
+  getFreshToken,
   userUid,
+  userEmail,
   scalingConfig,
   onConfigUpdated,
   resourceLogs,
@@ -574,6 +579,12 @@ export function ModelDatasetView({
           )}
         </div>
       </section>
+
+      <AlertRuleBuilder
+        token={token}
+        getFreshToken={getFreshToken}
+        userEmail={userEmail}
+      />
 
       <ThresholdImpactChart
         config={draft}

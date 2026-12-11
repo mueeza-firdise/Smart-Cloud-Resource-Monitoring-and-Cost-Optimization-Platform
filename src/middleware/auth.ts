@@ -16,6 +16,8 @@ export interface AuthRequest extends Request {
   dbUser?: AuthenticatedDbUser;
 }
 
+const VALID_UID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -23,25 +25,38 @@ export const requireAuth = async (
 ) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({error: 'Unauthorized: Missing token'});
+    res.status(401).json({error: 'Unauthorized: Missing bearer token.'});
     return;
   }
 
-  const token = authHeader.split('Bearer ')[1]?.trim();
-  if (!token) {
-    res.status(401).json({error: 'Unauthorized: Empty token'});
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length > 8192) {
+    res.status(401).json({error: 'Unauthorized: Invalid bearer token.'});
     return;
   }
 
   try {
     const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
 
-    const email = decodedToken.email || `${decodedToken.uid}@firebase.local`;
+    if (!VALID_UID_REGEX.test(decodedToken.uid)) {
+      res.status(401).json({error: 'Unauthorized: Invalid account identifier.'});
+      return;
+    }
+
+    if (decodedToken.email_verified !== true || typeof decodedToken.email !== 'string' || !decodedToken.email.trim()) {
+      res.status(403).json({
+        error: 'Forbidden: Verified account email is required to access CloudScale ML APIs.',
+      });
+      return;
+    }
+
+    const email = decodedToken.email.trim().slice(0, 254);
     const displayName =
       typeof decodedToken.name === 'string' && decodedToken.name.trim()
-        ? decodedToken.name.trim()
+        ? decodedToken.name.trim().slice(0, 100)
         : email.split('@')[0];
+
+    req.user = decodedToken;
 
     const dbUser = await getOrCreateUser(decodedToken.uid, email, displayName);
     req.dbUser = {
@@ -54,7 +69,8 @@ export const requireAuth = async (
 
     next();
   } catch (error) {
-    console.error('Error verifying Firebase ID token or syncing user:', error);
-    res.status(401).json({error: 'Unauthorized: Invalid or expired session token'});
+    const reason = error instanceof Error ? error.message : 'Token verification failed';
+    console.error('Auth middleware rejected request:', reason);
+    res.status(401).json({error: 'Unauthorized: Invalid or expired session token.'});
   }
 };

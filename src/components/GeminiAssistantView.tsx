@@ -21,7 +21,7 @@ interface GeminiAssistantViewProps {
   proactiveForecast?: ProactiveForecastSummary;
 }
 
-type ModelChoice = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+type ModelChoice = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 
 const QUICK_PROMPTS = [
   'Analyze my current CPU utilization, 3-step forecast, and scaling decision.',
@@ -94,7 +94,7 @@ export function GeminiAssistantView({
 
   function handleSelectModel(nextModel: ModelChoice) {
     setModel(nextModel);
-    if (nextModel === 'gemini-3.1-flash-lite') {
+    if (nextModel === 'gemini-3.5-flash-lite') {
       setUseSearchGrounding(false);
     }
   }
@@ -353,9 +353,9 @@ export function GeminiAssistantView({
             </button>
             <button
               type="button"
-              onClick={() => handleSelectModel('gemini-3.1-flash-lite')}
+              onClick={() => handleSelectModel('gemini-3.5-flash-lite')}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                model === 'gemini-3.1-flash-lite'
+                model === 'gemini-3.5-flash-lite'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}

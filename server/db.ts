@@ -183,11 +183,11 @@ export function getDb(): DatabaseSync {
     .prepare('SELECT id FROM admins WHERE username = ?')
     .get('admin') as {id: number} | undefined;
 
-  if (!existingAdmin) {
-    const defaultPass = process.env.ADMIN_DEFAULT_PASSWORD || 'admin123';
+  const envAdminPass = process.env.ADMIN_DEFAULT_PASSWORD?.trim();
+  if (!existingAdmin && envAdminPass) {
     db.prepare(
       'INSERT INTO admins (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)',
-    ).run('admin', hashPassword(defaultPass), 'Cloud Administrator', formatTimestamp());
+    ).run('admin', hashPassword(envAdminPass), 'Cloud Administrator', formatTimestamp());
   }
 
   const logCountRow = db

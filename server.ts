@@ -2,24 +2,50 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import {createServer as createViteServer} from 'vite';
+import {
+  dispatchSingleAlert,
+  evaluateAlertRulesForStep,
+  serializeAlertDelivery,
+  serializeAlertRule,
+  validateAlertRulePayload,
+} from './server/alerts.ts';
 import {formatTimestamp} from './server/db.ts';
 import {
+  analyzeUploadedDocument,
   fetchLiveCloudBenchmark,
   formatGeminiError,
   resolveSupportedModel,
   streamClusterAssistantReply,
+  SUPPORTED_DOCUMENT_MIME_TYPES,
 } from './server/gemini.ts';
 import {forecastNext3Steps, predictFutureCpu, trainLinearRegressionModel} from './server/ml.ts';
 import {buildPdfReportBuffer} from './server/pdf.ts';
 import {calculateCostMetrics, evaluateAutoScaling} from './server/scaler.ts';
 import {
+  apiErrorMiddleware,
+  createRateLimiter,
+  enforceSameOriginApiPolicy,
+  normalizeSessionId,
+  sanitizeBodyMiddleware,
+  securityHeadersMiddleware,
+} from './server/security.ts';
+import {
   appendChatMessages,
   clearChatHistory,
+  createAlertRule,
+  deleteAlertRule,
+  deleteDocumentAnalysis,
+  getAlertDeliveries,
+  getAlertRuleById,
+  getAlertRules,
   getChatHistory,
+  getDocumentAnalyses,
   getUserDashboardHistory,
   getUserScalingConfig,
   logUserSimulationStep,
   resetUserDemoBaseline,
+  saveDocumentAnalysis,
+  updateAlertRule,
   updateUserScalingConfig,
 } from './src/db/cloudRepo.ts';
 import {requireAuth, type AuthRequest} from './src/middleware/auth.ts';
@@ -49,7 +75,43 @@ async function startServer() {
   const mlModel = trainLinearRegressionModel();
 
   const app = express();
-  app.use(express.json({limit: '1mb'}));
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(securityHeadersMiddleware);
+  app.use('/api', enforceSameOriginApiPolicy);
+  app.use(
+    '/api',
+    createRateLimiter({
+      windowMs: 60_000,
+      maxRequests: 120,
+      keyPrefix: 'api_global',
+      keyBy: 'ip',
+    }),
+  );
+
+  const standardJsonParser = express.json({limit: '256kb'});
+  const documentJsonParser = express.json({limit: '35mb'});
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/documents/analyze' && req.method.toUpperCase() === 'POST') {
+      documentJsonParser(req, res, next);
+    } else {
+      standardJsonParser(req, res, next);
+    }
+  });
+  app.use('/api', sanitizeBodyMiddleware);
+
+  const aiActionLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 15,
+    keyPrefix: 'ai_ops',
+    keyBy: 'userOrIp',
+  });
+  const mutationLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    keyPrefix: 'mut_ops',
+    keyBy: 'userOrIp',
+  });
 
   app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
     res.json({user: req.dbUser});
@@ -70,8 +132,8 @@ async function startServer() {
       });
       res.json({history, model: mlModel, scalingConfig, proactiveForecast});
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Failed to load telemetry.';
-      res.status(500).json({error: msg});
+      console.error('Failed to load telemetry:', error);
+      res.status(500).json({error: 'Failed to load telemetry.'});
     }
   });
 
@@ -80,8 +142,8 @@ async function startServer() {
       const config = await getUserScalingConfig(req.dbUser!.id);
       res.json({scalingConfig: config});
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Failed to load scaling config.';
-      res.status(500).json({error: msg});
+      console.error('Failed to load scaling config:', error);
+      res.status(500).json({error: 'Failed to load scaling config.'});
     }
   });
 
@@ -141,12 +203,12 @@ async function startServer() {
 
       res.json({scalingConfig: updated});
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Failed to save scaling thresholds.';
-      res.status(500).json({error: msg});
+      console.error('Failed to save scaling thresholds:', error);
+      res.status(500).json({error: 'Failed to save scaling thresholds.'});
     }
   });
 
-  app.post('/api/simulate', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/simulate', requireAuth, mutationLimiter, async (req: AuthRequest, res) => {
     try {
       const userId = req.dbUser!.id;
       const mode = String(req.body?.mode || 'normal').toLowerCase();
@@ -293,22 +355,169 @@ async function startServer() {
         scaleUpHigh: scalingConfig.scaleUpHigh,
         scaleUpCritical: scalingConfig.scaleUpCritical,
       });
+      const triggeredAlerts = await evaluateAlertRulesForStep({
+        userId,
+        userEmail: req.dbUser!.email,
+        cpuUsage: cpu,
+        ramUsage: ram,
+        trafficMode: label,
+        serverCount: scaling.new_servers,
+      }).catch((err) => {
+        console.error('Alert rule evaluation failed:', err);
+        return [];
+      });
       res.json({
         mode: label,
         recommendations: scaling.recommendations,
         history: updated,
         proactiveForecast,
+        triggeredAlerts,
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Simulation execution failed.';
-      res.status(500).json({error: msg});
+      console.error('Simulation execution failed:', error);
+      res.status(500).json({error: 'Simulation execution failed.'});
+    }
+  });
+
+  // Custom Alert Notification Rule Builder Routes
+  app.get('/api/alert-rules', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const userId = req.dbUser!.id;
+      const [rules, deliveries] = await Promise.all([
+        getAlertRules(userId),
+        getAlertDeliveries(userId, 25),
+      ]);
+      res.json({
+        rules: rules.map(serializeAlertRule),
+        deliveries: deliveries.map(serializeAlertDelivery),
+      });
+    } catch (error: unknown) {
+      console.error('Failed to load alert rules:', error);
+      res.status(500).json({error: 'Failed to load alert rules.'});
+    }
+  });
+
+  app.post('/api/alert-rules', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const validation = validateAlertRulePayload((req.body ?? {}) as Record<string, unknown>);
+      if (validation.ok === false) {
+        res.status(400).json({error: validation.error});
+        return;
+      }
+      const created = await createAlertRule(req.dbUser!.id, validation.data);
+      res.status(201).json({rule: serializeAlertRule(created)});
+    } catch (error: unknown) {
+      console.error('Failed to create alert rule:', error);
+      res.status(500).json({error: 'Failed to create alert rule.'});
+    }
+  });
+
+  app.patch('/api/alert-rules/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ruleId = Number(req.params.id);
+      if (!Number.isInteger(ruleId) || ruleId <= 0) {
+        res.status(400).json({error: 'Invalid alert rule ID.'});
+        return;
+      }
+
+      const userId = req.dbUser!.id;
+      const existing = await getAlertRuleById(userId, ruleId);
+      if (!existing) {
+        res.status(404).json({error: 'Alert rule not found.'});
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const merged = {
+        name: body.name ?? existing.name,
+        metric: body.metric ?? existing.metric,
+        thresholdPercent: body.thresholdPercent ?? existing.thresholdPercent,
+        channel: body.channel ?? existing.channel,
+        target: body.target ?? existing.target,
+        enabled: body.enabled ?? existing.enabled,
+        cooldownMinutes: body.cooldownMinutes ?? existing.cooldownMinutes,
+      };
+      const validation = validateAlertRulePayload(merged);
+      if (validation.ok === false) {
+        res.status(400).json({error: validation.error});
+        return;
+      }
+
+      const updated = await updateAlertRule(userId, ruleId, validation.data);
+      if (!updated) {
+        res.status(404).json({error: 'Alert rule not found.'});
+        return;
+      }
+      res.json({rule: serializeAlertRule(updated)});
+    } catch (error: unknown) {
+      console.error('Failed to update alert rule:', error);
+      res.status(500).json({error: 'Failed to update alert rule.'});
+    }
+  });
+
+  app.delete('/api/alert-rules/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ruleId = Number(req.params.id);
+      if (!Number.isInteger(ruleId) || ruleId <= 0) {
+        res.status(400).json({error: 'Invalid alert rule ID.'});
+        return;
+      }
+      const deleted = await deleteAlertRule(req.dbUser!.id, ruleId);
+      if (!deleted) {
+        res.status(404).json({error: 'Alert rule not found.'});
+        return;
+      }
+      res.json({deleted: true});
+    } catch (error: unknown) {
+      console.error('Failed to delete alert rule:', error);
+      res.status(500).json({error: 'Failed to delete alert rule.'});
+    }
+  });
+
+  app.post('/api/alert-rules/:id/test', requireAuth, mutationLimiter, async (req: AuthRequest, res) => {
+    try {
+      const ruleId = Number(req.params.id);
+      if (!Number.isInteger(ruleId) || ruleId <= 0) {
+        res.status(400).json({error: 'Invalid alert rule ID.'});
+        return;
+      }
+      const userId = req.dbUser!.id;
+      const rule = await getAlertRuleById(userId, ruleId);
+      if (!rule) {
+        res.status(404).json({error: 'Alert rule not found.'});
+        return;
+      }
+
+      const history = await getUserDashboardHistory(userId, 1);
+      const latest = history.resource_logs[history.resource_logs.length - 1];
+      const currentVal = rule.metric === 'ram' ? latest?.ram_usage ?? 52 : latest?.cpu_usage ?? 45;
+      const simulatedBreachValue = Math.max(currentVal, Number((rule.thresholdPercent + 2.5).toFixed(1)));
+
+      const delivery = await dispatchSingleAlert({
+        userId,
+        userEmail: req.dbUser!.email,
+        rule,
+        measuredValue: simulatedBreachValue,
+        trafficMode: latest?.traffic_mode ?? 'Normal',
+        serverCount: latest?.server_count ?? 3,
+        isTest: true,
+      });
+
+      res.json({delivery});
+    } catch (error: unknown) {
+      console.error('Alert rule test failed:', error);
+      res.status(500).json({error: 'Failed to test alert rule.'});
     }
   });
 
   // Multi-Turn Gemini Cloud Architect Chat Routes
   app.get('/api/chat/history', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : 'default';
+      const sessionId = normalizeSessionId(req.query.sessionId);
+      if (!sessionId) {
+        res.status(400).json({error: 'Invalid chat session identifier.'});
+        return;
+      }
       const rows = await getChatHistory(req.dbUser!.id, sessionId, 50);
       res.json({
         messages: rows.map((r) => {
@@ -331,26 +540,34 @@ async function startServer() {
         }),
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Failed to load chat history.';
-      res.status(500).json({error: msg});
+      console.error('Chat history load failed:', error);
+      res.status(500).json({error: 'Failed to load chat history.'});
     }
   });
 
   app.delete('/api/chat/history', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : 'default';
+      const sessionId = normalizeSessionId(req.query.sessionId);
+      if (!sessionId) {
+        res.status(400).json({error: 'Invalid chat session identifier.'});
+        return;
+      }
       await clearChatHistory(req.dbUser!.id, sessionId);
       res.json({cleared: true});
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Failed to clear chat history.';
-      res.status(500).json({error: msg});
+      console.error('Chat history clear failed:', error);
+      res.status(500).json({error: 'Failed to clear chat history.'});
     }
   });
 
-  app.post('/api/chat/stream', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/chat/stream', requireAuth, aiActionLimiter, async (req: AuthRequest, res) => {
     const userId = req.dbUser!.id;
     const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : 'default';
+    const sessionId = normalizeSessionId(req.body?.sessionId);
+    if (!sessionId) {
+      res.status(400).json({error: 'Invalid chat session identifier.'});
+      return;
+    }
     const useSearchGrounding = req.body?.useSearchGrounding === true;
     const selectedModel = useSearchGrounding
       ? 'gemini-4-hydrogen'
@@ -444,7 +661,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/grounding/benchmark', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/grounding/benchmark', requireAuth, aiActionLimiter, async (req: AuthRequest, res) => {
     const useSearch = req.body?.mode !== 'standard';
     try {
       const userId = req.dbUser!.id;
@@ -474,6 +691,146 @@ async function startServer() {
         code: formatted.code,
         canRunStandard: useSearch && formatted.code === 'SEARCH_QUOTA_EXCEEDED',
       });
+    }
+  });
+
+  // Document & File Analysis Routes (.pdf, .docx, .xlsx, .pptx)
+  app.get('/api/documents/history', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rows = await getDocumentAnalyses(req.dbUser!.id, 20);
+      res.json({
+        analyses: rows.map((row) => {
+          let keyPoints: string[] = [];
+          let structuredData: Array<{section: string; field: string; value: string}> = [];
+          try {
+            const parsedKp = JSON.parse(row.keyPointsJson);
+            if (Array.isArray(parsedKp)) keyPoints = parsedKp.map(String);
+          } catch {
+            keyPoints = [];
+          }
+          try {
+            const parsedSd = JSON.parse(row.structuredDataJson);
+            if (Array.isArray(parsedSd)) structuredData = parsedSd;
+          } catch {
+            structuredData = [];
+          }
+          return {
+            id: row.id,
+            fileName: row.fileName,
+            mimeType: row.mimeType,
+            fileSizeBytes: row.fileSizeBytes,
+            prompt: row.prompt,
+            summary: row.summary,
+            keyPoints,
+            structuredData,
+            answer: row.answer,
+            model: row.model,
+            createdAt: row.createdAt.toISOString(),
+          };
+        }),
+      });
+    } catch (error: unknown) {
+      console.error('Failed to load document analyses:', error);
+      res.status(500).json({error: 'Failed to load document analyses.'});
+    }
+  });
+
+  app.post('/api/documents/analyze', requireAuth, aiActionLimiter, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const fileName = typeof body.fileName === 'string' ? path.basename(body.fileName.trim()) : '';
+      const rawMime = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+      const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+      const prompt =
+        typeof body.prompt === 'string' && body.prompt.trim()
+          ? body.prompt.trim().slice(0, 2000)
+          : 'Summarize the key points, extract structured metrics and entities, and highlight operational or cost insights.';
+
+      if (!fileName || !dataBase64) {
+        res.status(400).json({error: 'File name and file contents are required.'});
+        return;
+      }
+
+      const ext = path.extname(fileName).toLowerCase();
+      const canonicalMime = SUPPORTED_DOCUMENT_MIME_TYPES[ext];
+      const allowedMimes = new Set(Object.values(SUPPORTED_DOCUMENT_MIME_TYPES));
+      const effectiveMime = canonicalMime || (allowedMimes.has(rawMime) ? rawMime : '');
+
+      if (!effectiveMime) {
+        res.status(400).json({
+          error: 'Unsupported file type. Please upload a .pdf, .docx, .xlsx, or .pptx document.',
+        });
+        return;
+      }
+
+      const cleanBase64 = dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const byteLength = Buffer.from(cleanBase64, 'base64').byteLength;
+      if (!byteLength) {
+        res.status(400).json({error: 'Uploaded file appears empty or unreadable.'});
+        return;
+      }
+      if (byteLength > 25 * 1024 * 1024) {
+        res.status(400).json({error: 'File exceeds the 25 MB upload limit.'});
+        return;
+      }
+
+      const result = await analyzeUploadedDocument({
+        fileName,
+        mimeType: effectiveMime,
+        dataBase64: cleanBase64,
+        prompt,
+      });
+
+      const saved = await saveDocumentAnalysis(req.dbUser!.id, {
+        fileName,
+        mimeType: effectiveMime,
+        fileSizeBytes: byteLength,
+        prompt,
+        summary: result.summary,
+        keyPointsJson: JSON.stringify(result.keyPoints),
+        structuredDataJson: JSON.stringify(result.structuredData),
+        answer: result.answer,
+        model: result.model,
+      });
+
+      res.json({
+        analysis: {
+          id: saved.id,
+          fileName: saved.fileName,
+          mimeType: saved.mimeType,
+          fileSizeBytes: saved.fileSizeBytes,
+          prompt: saved.prompt,
+          summary: saved.summary,
+          keyPoints: result.keyPoints,
+          structuredData: result.structuredData,
+          answer: saved.answer,
+          model: saved.model,
+          createdAt: saved.createdAt.toISOString(),
+        },
+      });
+    } catch (error: unknown) {
+      console.error('Document analysis failed:', error);
+      const formatted = formatGeminiError(error, false);
+      res.status(formatted.status).json({error: formatted.message, code: formatted.code});
+    }
+  });
+
+  app.delete('/api/documents/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const docId = Number(req.params.id);
+      if (!Number.isInteger(docId) || docId <= 0) {
+        res.status(400).json({error: 'Invalid document analysis ID.'});
+        return;
+      }
+      const deleted = await deleteDocumentAnalysis(req.dbUser!.id, docId);
+      if (!deleted) {
+        res.status(404).json({error: 'Document analysis not found.'});
+        return;
+      }
+      res.json({deleted: true});
+    } catch (error: unknown) {
+      console.error('Document analysis delete failed:', error);
+      res.status(500).json({error: 'Failed to delete document analysis.'});
     }
   });
 
@@ -513,8 +870,8 @@ async function startServer() {
 
   app.get('/api/project-file', requireAuth, (req, res) => {
     const relPath = String(req.query.path || '');
-    if (!relPath) {
-      res.status(400).json({error: 'Missing file path.'});
+    if (!relPath || relPath.includes('\0')) {
+      res.status(400).json({error: 'Missing or invalid file path.'});
       return;
     }
     const resolved = path.resolve(PROJECT_ROOT, relPath);
@@ -522,12 +879,18 @@ async function startServer() {
       res.status(404).json({error: 'File not found.'});
       return;
     }
-    const stat = fs.statSync(resolved);
+    const realRoot = fs.realpathSync(PROJECT_ROOT);
+    const realTarget = fs.realpathSync(resolved);
+    if (!realTarget.startsWith(realRoot + path.sep)) {
+      res.status(403).json({error: 'Access denied outside project directory.'});
+      return;
+    }
+    const stat = fs.statSync(realTarget);
     if (!stat.isFile()) {
       res.status(400).json({error: 'Not a file.'});
       return;
     }
-    const content = fs.readFileSync(resolved, 'utf-8');
+    const content = fs.readFileSync(realTarget, 'utf-8');
     const lines = content.split('\n');
     const truncated = relPath.endsWith('.csv') && lines.length > 60;
     res.json({
@@ -538,10 +901,16 @@ async function startServer() {
     });
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({error: 'API endpoint not found.'});
+  });
+
+  app.use(apiErrorMiddleware);
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
