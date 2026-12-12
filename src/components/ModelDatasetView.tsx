@@ -1,6 +1,7 @@
 import {useEffect, useState} from 'react';
 import {BookmarkPlus, RotateCcw, Save, SlidersHorizontal, Trash2} from 'lucide-react';
 import {AlertRuleBuilder} from './AlertRuleBuilder';
+import {IncidentWebhookPanel} from './IncidentWebhookPanel';
 import {ThresholdImpactChart} from './ThresholdImpactChart';
 import {deleteScalingPreset, saveScalingPreset} from '../lib/firestoreStore';
 import type {
@@ -53,6 +54,7 @@ export function ModelDatasetView({
   const [savingPreset, setSavingPreset] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [alertSyncTick, setAlertSyncTick] = useState(0);
 
   useEffect(() => {
     setDraft(scalingConfig);
@@ -580,10 +582,18 @@ export function ModelDatasetView({
         </div>
       </section>
 
+      <IncidentWebhookPanel
+        token={token}
+        getFreshToken={getFreshToken}
+        criticalCpuThreshold={draft.scaleUpCritical}
+        onSyncChange={() => setAlertSyncTick((n) => n + 1)}
+      />
+
       <AlertRuleBuilder
         token={token}
         getFreshToken={getFreshToken}
         userEmail={userEmail}
+        refreshSignal={alertSyncTick}
       />
 
       <ThresholdImpactChart

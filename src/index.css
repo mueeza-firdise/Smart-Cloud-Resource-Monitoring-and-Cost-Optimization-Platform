@@ -16,3 +16,150 @@
     font-family: var(--font-display);
   }
 }
+
+@keyframes counterPop {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes cardPulseUp {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.36);
+  }
+  40% {
+    transform: scale(1.028);
+    box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.14);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+  }
+}
+
+@keyframes cardPulseDown {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.36);
+  }
+  40% {
+    transform: scale(0.978);
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.14);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes telemetryPulseUp {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.24);
+  }
+  40% {
+    transform: scale(1.018);
+    box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.1);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0);
+  }
+}
+
+@keyframes telemetryPulseDown {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(20, 184, 166, 0.24);
+  }
+  40% {
+    transform: scale(0.986);
+    box-shadow: 0 0 0 4px rgba(20, 184, 166, 0.1);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(20, 184, 166, 0);
+  }
+}
+
+@keyframes nodeScaleIn {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.65;
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.42);
+  }
+  45% {
+    transform: scale(1.055);
+    opacity: 1;
+    box-shadow: 0 0 0 5px rgba(37, 99, 235, 0.16);
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+  }
+}
+
+@keyframes nodeScaleOut {
+  0% {
+    transform: scale(1.03);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.34);
+  }
+  45% {
+    transform: scale(0.955);
+    box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.14);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+  }
+}
+
+.animate-counter-pop {
+  display: inline-block;
+  transform-origin: left center;
+  animation: counterPop 650ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-card-pulse-up {
+  animation: cardPulseUp 900ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-card-pulse-down {
+  animation: cardPulseDown 900ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-telemetry-pulse-up {
+  animation: telemetryPulseUp 780ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-telemetry-pulse-down {
+  animation: telemetryPulseDown 780ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-node-scale-in {
+  animation: nodeScaleIn 820ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-node-scale-out {
+  animation: nodeScaleOut 820ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-counter-pop,
+  .animate-card-pulse-up,
+  .animate-card-pulse-down,
+  .animate-telemetry-pulse-up,
+  .animate-telemetry-pulse-down,
+  .animate-node-scale-in,
+  .animate-node-scale-out {
+    animation: none !important;
+  }
+}

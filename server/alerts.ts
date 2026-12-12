@@ -24,6 +24,14 @@ export interface ValidatedAlertRuleInput {
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PAGERDUTY_KEY_REGEX = /^[a-zA-Z0-9]{32}$/;
+
+function normalizeChannel(channel: string): AlertRuleChannel {
+  if (channel === 'webhook' || channel === 'slack' || channel === 'pagerduty') {
+    return channel;
+  }
+  return 'email';
+}
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
@@ -159,8 +167,8 @@ export function validateAlertRulePayload(body: Record<string, unknown>): {
     return {ok: false, error: 'Threshold percentage must be between 1% and 99%.'};
   }
 
-  if (channel !== 'email' && channel !== 'webhook') {
-    return {ok: false, error: 'Notification channel must be Email or Webhook.'};
+  if (channel !== 'email' && channel !== 'webhook' && channel !== 'slack' && channel !== 'pagerduty') {
+    return {ok: false, error: 'Notification channel must be Email, Webhook, Slack, or PagerDuty.'};
   }
 
   if (!Number.isInteger(cooldownRaw) || cooldownRaw < 0 || cooldownRaw > 1440) {
@@ -185,12 +193,33 @@ export function validateAlertRulePayload(body: Record<string, unknown>): {
     };
   }
 
+  if (channel === 'pagerduty' && PAGERDUTY_KEY_REGEX.test(target)) {
+    return {
+      ok: true,
+      data: {
+        name,
+        metric,
+        thresholdPercent: Number(thresholdPercent.toFixed(1)),
+        channel,
+        target,
+        enabled,
+        cooldownMinutes: cooldownRaw,
+      },
+    };
+  }
+
   if (target.length > 500) {
     return {ok: false, error: 'Webhook URL must be 500 characters or fewer.'};
   }
   const urlCheck = validateStaticWebhookUrl(target);
   if (!urlCheck.valid) {
-    return {ok: false, error: urlCheck.error};
+    return {
+      ok: false,
+      error:
+        channel === 'pagerduty'
+          ? 'Enter a 32-character PagerDuty Integration Key or a valid public https:// Events v2 URL.'
+          : urlCheck.error,
+    };
   }
 
   return {
@@ -225,7 +254,7 @@ export function serializeAlertRule(row: {
     name: row.name,
     metric: row.metric === 'ram' ? 'ram' : 'cpu',
     thresholdPercent: row.thresholdPercent,
-    channel: row.channel === 'webhook' ? 'webhook' : 'email',
+    channel: normalizeChannel(row.channel),
     target: row.target,
     enabled: row.enabled,
     cooldownMinutes: row.cooldownMinutes,
@@ -257,7 +286,7 @@ export function serializeAlertDelivery(row: {
     metric: row.metric === 'ram' ? 'ram' : 'cpu',
     measuredValue: row.measuredValue,
     thresholdPercent: row.thresholdPercent,
-    channel: row.channel === 'webhook' ? 'webhook' : 'email',
+    channel: normalizeChannel(row.channel),
     target: row.target,
     status,
     responseDetail: row.responseDetail,
@@ -282,33 +311,95 @@ export async function dispatchSingleAlert(params: {
   isTest?: boolean;
 }): Promise<AlertDeliveryItem> {
   const metric: AlertRuleMetric = params.rule.metric === 'ram' ? 'ram' : 'cpu';
-  const channel: AlertRuleChannel = params.rule.channel === 'webhook' ? 'webhook' : 'email';
+  const channel: AlertRuleChannel = normalizeChannel(params.rule.channel);
   const metricLabel = metric === 'cpu' ? 'CPU Usage' : 'Memory (RAM) Usage';
   const eventType = params.isTest ? 'cloudscale.alert.test' : 'cloudscale.alert.breach';
 
   let status: AlertDeliveryStatus = 'recorded';
   let responseDetail = '';
 
-  if (channel === 'webhook') {
+  if (channel === 'webhook' || channel === 'slack' || channel === 'pagerduty') {
     try {
-      const safeUrl = await assertResolvedPublicWebhookUrl(params.rule.target);
-      const payload = {
-        event: eventType,
-        text: `[CloudScale ML] ${params.rule.name}: ${metricLabel} at ${params.measuredValue.toFixed(1)}% (threshold > ${params.rule.thresholdPercent}%) on ${params.serverCount} nodes (${params.trafficMode} traffic).`,
-        rule: {
-          id: params.rule.id,
-          name: params.rule.name,
-          metric,
-          thresholdPercent: params.rule.thresholdPercent,
-        },
-        telemetry: {
-          measuredValue: Number(params.measuredValue.toFixed(2)),
-          trafficMode: params.trafficMode,
-          serverCount: params.serverCount,
-          timestamp: new Date().toISOString(),
-        },
-        ownerEmail: params.userEmail,
-      };
+      const targetIsPdRoutingKey =
+        channel === 'pagerduty' && PAGERDUTY_KEY_REGEX.test(params.rule.target.trim());
+      const dispatchEndpoint = targetIsPdRoutingKey
+        ? 'https://events.pagerduty.com/v2/enqueue'
+        : params.rule.target;
+      const safeUrl = await assertResolvedPublicWebhookUrl(dispatchEndpoint);
+      const timestampIso = new Date().toISOString();
+
+      let payload: Record<string, unknown>;
+      if (channel === 'slack') {
+        const headline = params.isTest
+          ? `[TEST] Critical Incident Alert: ${params.rule.name}`
+          : `Critical CPU Incident: ${params.rule.name}`;
+        payload = {
+          text: `${headline} — ${metricLabel} at ${params.measuredValue.toFixed(1)}% (threshold > ${params.rule.thresholdPercent}%) across ${params.serverCount} nodes.`,
+          blocks: [
+            {
+              type: 'header',
+              text: {type: 'plain_text', text: headline, emoji: false},
+            },
+            {
+              type: 'section',
+              fields: [
+                {type: 'mrkdwn', text: `*Metric:*\n${metricLabel}`},
+                {type: 'mrkdwn', text: `*Measured:*\n${params.measuredValue.toFixed(1)}% (Limit > ${params.rule.thresholdPercent}%)`},
+                {type: 'mrkdwn', text: `*Active Fleet:*\n${params.serverCount} nodes`},
+                {type: 'mrkdwn', text: `*Traffic Mode:*\n${params.trafficMode}`},
+              ],
+            },
+            {
+              type: 'context',
+              elements: [
+                {type: 'mrkdwn', text: `CloudScale ML Auto-Scaler · ${timestampIso}`},
+              ],
+            },
+          ],
+        };
+      } else if (channel === 'pagerduty') {
+        payload = {
+          routing_key: targetIsPdRoutingKey ? params.rule.target.trim() : 'cloudscale-webhook-integration',
+          event_action: 'trigger',
+          dedup_key: `cloudscale-critical-user-${params.userId}-rule-${params.rule.id}`,
+          payload: {
+            summary: `${params.isTest ? '[TEST] ' : ''}[CloudScale ML] ${params.rule.name}: ${metricLabel} ${params.measuredValue.toFixed(1)}% > ${params.rule.thresholdPercent}%`,
+            severity: 'critical',
+            source: 'cloudscale-ml-autoscaler',
+            component: 'elastic-compute-cluster',
+            group: 'production-nodes',
+            class: 'cpu-critical-breach',
+            timestamp: timestampIso,
+            custom_details: {
+              rule_name: params.rule.name,
+              metric: metricLabel,
+              measured_percent: Number(params.measuredValue.toFixed(2)),
+              threshold_percent: params.rule.thresholdPercent,
+              active_servers: params.serverCount,
+              traffic_mode: params.trafficMode,
+              owner_email: params.userEmail,
+            },
+          },
+        };
+      } else {
+        payload = {
+          event: eventType,
+          text: `[CloudScale ML] ${params.rule.name}: ${metricLabel} at ${params.measuredValue.toFixed(1)}% (threshold > ${params.rule.thresholdPercent}%) on ${params.serverCount} nodes (${params.trafficMode} traffic).`,
+          rule: {
+            id: params.rule.id,
+            name: params.rule.name,
+            metric,
+            thresholdPercent: params.rule.thresholdPercent,
+          },
+          telemetry: {
+            measuredValue: Number(params.measuredValue.toFixed(2)),
+            trafficMode: params.trafficMode,
+            serverCount: params.serverCount,
+            timestamp: timestampIso,
+          },
+          ownerEmail: params.userEmail,
+        };
+      }
 
       const resp = await fetch(safeUrl.toString(), {
         method: 'POST',
@@ -323,10 +414,20 @@ export async function dispatchSingleAlert(params: {
 
       if (resp.ok) {
         status = 'delivered';
-        responseDetail = `Webhook delivered (HTTP ${resp.status}).`;
+        responseDetail =
+          channel === 'slack'
+            ? `Slack incident alert delivered (HTTP ${resp.status}).`
+            : channel === 'pagerduty'
+              ? `PagerDuty incident triggered (HTTP ${resp.status}).`
+              : `Webhook delivered (HTTP ${resp.status}).`;
       } else {
         status = 'failed';
-        responseDetail = `Webhook endpoint returned HTTP ${resp.status}.`;
+        responseDetail =
+          channel === 'slack'
+            ? `Slack webhook returned HTTP ${resp.status}.`
+            : channel === 'pagerduty'
+              ? `PagerDuty Events API returned HTTP ${resp.status}.`
+              : `Webhook endpoint returned HTTP ${resp.status}.`;
       }
     } catch (err: unknown) {
       status = 'failed';

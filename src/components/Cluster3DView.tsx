@@ -20,8 +20,10 @@ interface Cluster3DViewProps {
   networkLoad: number;
   trafficMode: string;
   scalingConfig: ScalingConfig;
-  onSimulate?: (mode: 'normal' | 'heavy' | 'peak') => void;
+  onSimulate?: (mode: 'quiet' | 'normal' | 'heavy' | 'peak') => void;
   simulating?: boolean;
+  trafficRunning?: boolean;
+  onToggleTraffic?: () => void;
 }
 
 type CameraPreset = 'isometric' | 'core' | 'top';
@@ -57,6 +59,8 @@ export function Cluster3DView({
   scalingConfig,
   onSimulate,
   simulating = false,
+  trafficRunning = false,
+  onToggleTraffic,
 }: Cluster3DViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const telemetryRef = useRef({
@@ -454,8 +458,39 @@ export function Cluster3DView({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {onToggleTraffic && (
+              <button
+                type="button"
+                onClick={onToggleTraffic}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  trafficRunning
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'bg-blue-600 hover:bg-blue-700 text-white'
+                }`}
+              >
+                {trafficRunning ? (
+                  <>
+                    <Pause className="w-3.5 h-3.5 shrink-0" />
+                    <span>Pause Auto-Traffic</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5 shrink-0" />
+                    <span>Auto-Traffic Wave</span>
+                  </>
+                )}
+              </button>
+            )}
             {onSimulate && (
               <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={simulating}
+                  onClick={() => onSimulate('quiet')}
+                  className="px-2.5 py-1.5 rounded-md border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 text-xs font-medium text-emerald-800 dark:text-emerald-300 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Quiet
+                </button>
                 <button
                   type="button"
                   disabled={simulating}

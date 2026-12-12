@@ -112,6 +112,12 @@ async function startServer() {
     keyPrefix: 'mut_ops',
     keyBy: 'userOrIp',
   });
+  const simulateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 60,
+    keyPrefix: 'sim_ops',
+    keyBy: 'userOrIp',
+  });
 
   app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
     res.json({user: req.dbUser});
@@ -208,7 +214,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/simulate', requireAuth, mutationLimiter, async (req: AuthRequest, res) => {
+  app.post('/api/simulate', requireAuth, simulateLimiter, async (req: AuthRequest, res) => {
     try {
       const userId = req.dbUser!.id;
       const mode = String(req.body?.mode || 'normal').toLowerCase();
@@ -263,6 +269,12 @@ async function startServer() {
         label = 'Peak (Jury Demo)';
         forcedPredictedCpu = 96.0;
         forceDemoScale = true;
+      } else if (mode === 'quiet') {
+        cpu = rand(10, 24);
+        ram = rand(24, 42);
+        usersCount = Math.round(75 + Math.random() * 95);
+        network = Number((usersCount * 0.72 + rand(-10, 12)).toFixed(2));
+        label = 'Quiet';
       } else if (mode === 'normal') {
         cpu = rand(20, 60);
         ram = rand(34, 62);
@@ -281,6 +293,25 @@ async function startServer() {
         usersCount = Math.round(840 + Math.random() * 340);
         network = Number((usersCount * 0.86 + rand(5, 30)).toFixed(2));
         label = 'Peak';
+      } else if (mode === 'artificial') {
+        const rawIntensity = Number(req.body?.intensity);
+        const intensity = Number.isFinite(rawIntensity)
+          ? Math.max(0, Math.min(100, rawIntensity))
+          : 50;
+        const capacityRelief = Math.min(18, Math.max(0, (currentServers - scalingConfig.minServers) * 1.15));
+        const rawDemandCpu = 12 + intensity * 0.88 - capacityRelief * 0.45 + rand(-2.2, 2.2);
+        cpu = Number(Math.max(8, Math.min(99.5, rawDemandCpu)).toFixed(2));
+        ram = Number(Math.max(22, Math.min(95, 26 + intensity * 0.66 + rand(-2.5, 2.5))).toFixed(2));
+        usersCount = Math.round(Math.max(60, 85 + intensity * 11.4 + rand(-18, 18)));
+        network = Number(Math.max(55, usersCount * 0.82 + rand(-12, 18)).toFixed(2));
+        label =
+          intensity >= 82
+            ? 'Auto: Spike'
+            : intensity >= 60
+              ? 'Auto: Heavy'
+              : intensity >= 25
+                ? 'Auto: Normal'
+                : 'Auto: Quiet';
       } else {
         res.status(400).json({error: 'Invalid simulation mode.'});
         return;
@@ -369,6 +400,7 @@ async function startServer() {
       res.json({
         mode: label,
         recommendations: scaling.recommendations,
+        scaling,
         history: updated,
         proactiveForecast,
         triggeredAlerts,

@@ -498,7 +498,7 @@ export async function createAlertRule(
     name: string;
     metric: 'cpu' | 'ram';
     thresholdPercent: number;
-    channel: 'email' | 'webhook';
+    channel: 'email' | 'webhook' | 'slack' | 'pagerduty';
     target: string;
     enabled: boolean;
     cooldownMinutes: number;
@@ -532,7 +532,7 @@ export async function updateAlertRule(
     name: string;
     metric: 'cpu' | 'ram';
     thresholdPercent: number;
-    channel: 'email' | 'webhook';
+    channel: 'email' | 'webhook' | 'slack' | 'pagerduty';
     target: string;
     enabled: boolean;
     cooldownMinutes: number;
@@ -600,7 +600,7 @@ export async function recordAlertDelivery(
     metric: 'cpu' | 'ram';
     measuredValue: number;
     thresholdPercent: number;
-    channel: 'email' | 'webhook';
+    channel: 'email' | 'webhook' | 'slack' | 'pagerduty';
     target: string;
     status: 'delivered' | 'recorded' | 'failed';
     responseDetail: string;

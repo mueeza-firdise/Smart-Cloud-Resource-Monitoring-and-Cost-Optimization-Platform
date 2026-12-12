@@ -184,11 +184,13 @@ export function predictFutureCpu(input: {
     model.intercept +
     vector.reduce((sum, val, idx) => sum + val * model.coefficients[idx], 0);
 
-  // If instantaneous surge happens, apply load-momentum adjustment bounded 5..100
+  // Apply bounded momentum adjustment for high surges and low-utilization troughs
   const surgeAdjusted =
     input.cpuUsage >= 85
       ? Math.max(raw, Math.min(99.2, input.cpuUsage + 3.4))
-      : raw;
+      : input.cpuUsage <= 26
+        ? Math.min(raw, Math.max(8, input.cpuUsage - 2.4))
+        : raw;
 
   return {
     predictedCpu: Number(Math.max(5, Math.min(100, surgeAdjusted)).toFixed(2)),

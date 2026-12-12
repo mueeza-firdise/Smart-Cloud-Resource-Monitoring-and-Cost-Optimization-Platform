@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {onIdTokenChanged, signOut, type User} from 'firebase/auth';
 import {
   Activity,
@@ -28,6 +28,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
+import {ArtificialTrafficPanel} from './components/ArtificialTrafficPanel';
 import {Cluster3DView} from './components/Cluster3DView';
 import {DocumentAnalysisView} from './components/DocumentAnalysisView';
 import {GeminiAssistantView} from './components/GeminiAssistantView';
@@ -51,11 +52,13 @@ import {
 } from './lib/firestoreStore';
 import type {
   AlertDeliveryItem,
+  ArtificialTrafficPattern,
   AuthenticatedUser,
   CloudBenchmarkResult,
   DashboardHistory,
   ScalingConfig,
   ScalingPresetDoc,
+  SimulationMode,
   TelemetrySnapshotDoc,
   TrainedModelInfo,
 } from './types';
@@ -77,6 +80,21 @@ const DEFAULT_SCALING_CONFIG: ScalingConfig = {
   minServers: 2,
   maxServers: 20,
 };
+
+const WAVE_SEQUENCE = [24, 38, 56, 76, 89, 95, 91, 74, 52, 30, 16, 11, 15, 29, 49, 68];
+const SURGE_SEQUENCE = [48, 70, 86, 93, 97, 94, 90, 96];
+const DRAIN_SEQUENCE = [56, 36, 22, 14, 10, 11, 13, 15];
+
+function computeTargetIntensity(
+  pattern: ArtificialTrafficPattern,
+  tick: number,
+  customIntensity: number,
+): number {
+  if (pattern === 'custom') return customIntensity;
+  if (pattern === 'surge') return SURGE_SEQUENCE[tick % SURGE_SEQUENCE.length];
+  if (pattern === 'drain') return DRAIN_SEQUENCE[tick % DRAIN_SEQUENCE.length];
+  return WAVE_SEQUENCE[tick % WAVE_SEQUENCE.length];
+}
 
 function getLoadStatus(cpu: number, highThreshold: number): {
   label: string;
@@ -135,6 +153,21 @@ export default function App() {
   const [dismissedBreachKey, setDismissedBreachKey] = useState<string | null>(null);
   const [dismissedToastKey, setDismissedToastKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [trafficRunning, setTrafficRunning] = useState(false);
+  const [trafficPattern, setTrafficPattern] = useState<ArtificialTrafficPattern>('wave');
+  const [trafficSpeedMs, setTrafficSpeedMs] = useState<1500 | 2500>(2500);
+  const [customIntensity, setCustomIntensity] = useState(78);
+  const [trafficTick, setTrafficTick] = useState(0);
+  const [scalePulse, setScalePulse] = useState<{
+    id: number;
+    direction: 'up' | 'down';
+    delta: number;
+  } | null>(null);
+
+  const simulatingRef = useRef(false);
+  const trafficTickRef = useRef(0);
+  const prevScalingIdRef = useRef<number | null>(null);
 
   const proactiveForecast = useMemo(
     () =>
@@ -240,48 +273,105 @@ export default function App() {
     };
   }, [token, firebaseUser, fetchTelemetry]);
 
-  async function runSimulation(mode: 'normal' | 'heavy' | 'peak' | 'demo_peak' | 'reset_demo') {
-    if (!firebaseUser) return;
-    setSimulating(true);
-    setErrorMsg(null);
-    try {
-      const freshToken = await firebaseUser.getIdToken();
-      setToken(freshToken);
-      const res = await fetch('/api/simulate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${freshToken}`,
-        },
-        body: JSON.stringify({mode}),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Simulation step failed.');
-        return;
+  const runSimulation = useCallback(
+    async (mode: SimulationMode, options?: {intensity?: number}) => {
+      if (!firebaseUser || simulatingRef.current) return;
+      simulatingRef.current = true;
+      setSimulating(true);
+      setErrorMsg(null);
+      try {
+        const freshToken = await firebaseUser.getIdToken();
+        setToken(freshToken);
+        const res = await fetch('/api/simulate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${freshToken}`,
+          },
+          body: JSON.stringify({
+            mode,
+            ...(typeof options?.intensity === 'number' ? {intensity: options.intensity} : {}),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setErrorMsg(data.error || 'Simulation step failed.');
+          if (res.status === 429) {
+            setTrafficRunning(false);
+          }
+          return;
+        }
+        setHistory(data.history);
+        const baseRecs: string[] = Array.isArray(data.recommendations)
+          ? data.recommendations
+          : [];
+        const triggeredAlerts: AlertDeliveryItem[] = Array.isArray(data.triggeredAlerts)
+          ? data.triggeredAlerts
+          : [];
+        if (triggeredAlerts.length > 0) {
+          const alertLines = triggeredAlerts.map(
+            (a) =>
+              `Custom Alert "${a.ruleName}": ${a.metric === 'ram' ? 'Memory' : 'CPU'} ${a.measuredValue.toFixed(1)}% > ${a.thresholdPercent}% (${a.channel} · ${a.status})`,
+          );
+          setRecommendations([...alertLines, ...baseRecs]);
+        } else {
+          setRecommendations(baseRecs);
+        }
+      } catch {
+        setErrorMsg('Network error during simulation.');
+        setTrafficRunning(false);
+      } finally {
+        simulatingRef.current = false;
+        setSimulating(false);
       }
-      setHistory(data.history);
-      const baseRecs: string[] = Array.isArray(data.recommendations)
-        ? data.recommendations
-        : [];
-      const triggeredAlerts: AlertDeliveryItem[] = Array.isArray(data.triggeredAlerts)
-        ? data.triggeredAlerts
-        : [];
-      if (triggeredAlerts.length > 0) {
-        const alertLines = triggeredAlerts.map(
-          (a) =>
-            `Custom Alert "${a.ruleName}": ${a.metric === 'ram' ? 'Memory' : 'CPU'} ${a.measuredValue.toFixed(1)}% > ${a.thresholdPercent}% (${a.channel} · ${a.status})`,
-        );
-        setRecommendations([...alertLines, ...baseRecs]);
-      } else {
-        setRecommendations(baseRecs);
-      }
-    } catch {
-      setErrorMsg('Network error during simulation.');
-    } finally {
-      setSimulating(false);
+    },
+    [firebaseUser],
+  );
+
+  const triggerArtificialStep = useCallback(() => {
+    const stepIdx = trafficTickRef.current;
+    const nextIntensity = computeTargetIntensity(trafficPattern, stepIdx, customIntensity);
+    trafficTickRef.current = stepIdx + 1;
+    setTrafficTick(stepIdx + 1);
+    void runSimulation('artificial', {intensity: nextIntensity});
+  }, [trafficPattern, customIntensity, runSimulation]);
+
+  useEffect(() => {
+    if (!trafficRunning || !firebaseUser) return;
+    const timer = window.setInterval(() => {
+      triggerArtificialStep();
+    }, trafficSpeedMs);
+    return () => window.clearInterval(timer);
+  }, [trafficRunning, trafficSpeedMs, firebaseUser, triggerArtificialStep]);
+
+  useEffect(() => {
+    if (!firebaseUser) {
+      prevScalingIdRef.current = null;
+      setScalePulse(null);
+      return;
     }
-  }
+    const scalingLogs = history?.scaling_history;
+    if (!scalingLogs || scalingLogs.length === 0) return;
+    const latestEvent = scalingLogs[scalingLogs.length - 1];
+    if (prevScalingIdRef.current === null) {
+      prevScalingIdRef.current = latestEvent.id;
+      return;
+    }
+    if (latestEvent.id !== prevScalingIdRef.current) {
+      prevScalingIdRef.current = latestEvent.id;
+      if (latestEvent.delta !== 0) {
+        setScalePulse({
+          id: latestEvent.id,
+          direction: latestEvent.delta > 0 ? 'up' : 'down',
+          delta: latestEvent.delta,
+        });
+        const timeoutId = window.setTimeout(() => {
+          setScalePulse((current) => (current?.id === latestEvent.id ? null : current));
+        }, 1050);
+        return () => window.clearTimeout(timeoutId);
+      }
+    }
+  }, [firebaseUser, history?.scaling_history]);
 
   async function handleSaveSnapshot() {
     if (!firebaseUser || !history) return;
@@ -452,16 +542,19 @@ export default function App() {
     .toUpperCase();
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex transition-colors">
+    <div className="min-h-screen bg-[#F2F6FC] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex transition-colors">
       {/* Sidebar (Desktop) */}
-      <aside className="hidden md:flex md:w-64 md:flex-col bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
-        <div className="h-16 px-6 flex items-center border-b border-slate-200 dark:border-slate-800">
-          <span className="font-display font-bold text-lg tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+      <aside className="hidden md:flex md:w-64 md:flex-col bg-gradient-to-b from-slate-950 via-[#0F172A] to-[#0A1E36] text-slate-100 border-r border-slate-800/90 shrink-0">
+        <div className="h-16 px-5 flex items-center gap-3 border-b border-slate-800/90">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center shadow-sm shadow-blue-500/25 shrink-0">
+            <Server className="w-4 h-4 text-white" />
+          </div>
+          <span className="font-display font-bold text-lg tracking-tight text-white whitespace-nowrap">
             CloudScale ML
           </span>
         </div>
 
-        <nav className="flex-1 px-3 py-5 space-y-1">
+        <nav className="flex-1 px-3 py-5 space-y-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -471,45 +564,45 @@ export default function App() {
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
                   active
-                    ? 'bg-blue-600 text-white font-semibold'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                    ? 'bg-gradient-to-r from-blue-600 to-cyan-600 text-white font-semibold shadow-sm shadow-blue-900/40'
+                    : 'text-slate-300 hover:bg-white/8 hover:text-white'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-sky-300/80'}`} />
                 <span>{item.label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="p-4 border-t border-slate-800/90 space-y-3 bg-slate-950/35">
           <div className="flex items-center gap-3 min-w-0">
             {user.photoURL ? (
               <img
                 src={user.photoURL}
                 alt={user.displayName}
                 referrerPolicy="no-referrer"
-                className="w-8 h-8 rounded-full object-cover shrink-0 border border-slate-200 dark:border-slate-700"
+                className="w-8 h-8 rounded-full object-cover shrink-0 border border-slate-700"
               />
             ) : (
-              <div className="w-8 h-8 rounded-full bg-blue-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-blue-500 to-cyan-500 text-white text-xs font-semibold flex items-center justify-center shrink-0">
                 {initials}
               </div>
             )}
             <div className="min-w-0 text-xs">
-              <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+              <div className="font-semibold text-white truncate">
                 {user.displayName}
               </div>
-              <div className="text-slate-500 dark:text-slate-400 truncate">{user.email}</div>
+              <div className="text-slate-400 truncate">{user.email}</div>
             </div>
           </div>
 
           <button
             type="button"
             onClick={handleLogout}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-700/80 bg-slate-900/60 hover:bg-slate-800 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Sign Out</span>
@@ -520,23 +613,29 @@ export default function App() {
       {/* Mobile Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 md:hidden flex">
-          <div className="w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col">
-            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-              <span className="font-display font-bold text-lg text-slate-900 dark:text-white">
-                CloudScale ML
-              </span>
+          <div className="w-64 bg-gradient-to-b from-slate-950 via-[#0F172A] to-[#0A1E36] text-slate-100 border-r border-slate-800 flex flex-col">
+            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center">
+                  <Server className="w-3.5 h-3.5 text-white" />
+                </div>
+                <span className="font-display font-bold text-base text-white">
+                  CloudScale ML
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
                 aria-label="Close navigation"
-                className="p-1.5 text-slate-600 dark:text-slate-400 cursor-pointer"
+                className="p-1.5 text-slate-300 hover:text-white cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 px-3 py-4 space-y-1">
+            <nav className="flex-1 px-3 py-4 space-y-1.5">
               {navItems.map((item) => {
                 const Icon = item.icon;
+                const active = activeTab === item.id;
                 return (
                   <button
                     key={item.id}
@@ -546,9 +645,9 @@ export default function App() {
                       setMobileNavOpen(false);
                     }}
                     className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium cursor-pointer ${
-                      activeTab === item.id
-                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      active
+                        ? 'bg-gradient-to-r from-blue-600 to-cyan-600 text-white font-semibold'
+                        : 'text-slate-300 hover:bg-white/8 hover:text-white'
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" />
@@ -557,11 +656,11 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-200 dark:border-slate-800">
+            <div className="p-4 border-t border-slate-800">
               <button
                 type="button"
                 onClick={handleLogout}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer"
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-700 bg-slate-900/60 text-xs font-medium text-slate-200 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Sign Out</span>
@@ -569,16 +668,16 @@ export default function App() {
             </div>
           </div>
           <div
-            className="flex-1 bg-slate-900/40"
+            className="flex-1 bg-slate-900/50 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
           />
         </div>
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 bg-[radial-gradient(ellipse_at_top_right,rgba(37,99,235,0.06),transparent_48%),radial-gradient(ellipse_at_bottom_left,rgba(6,182,212,0.05),transparent_45%)] dark:bg-none">
         {/* Top Bar Contract: Breadcrumb on left, clean actions on right */}
-        <header className="h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between gap-8 sticky top-0 z-20">
+        <header className="h-16 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-6 flex items-center justify-between gap-8 sticky top-0 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -623,16 +722,16 @@ export default function App() {
               type="button"
               onClick={() => setIsDark((d) => !d)}
               aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
             >
-              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-blue-600" />}
             </button>
 
             <button
               type="button"
               onClick={handleDownloadPdf}
               disabled={downloadingPdf}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 shadow-sm shadow-blue-600/20 transition-all cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>{downloadingPdf ? 'Generating...' : 'Download PDF Report'}</span>
@@ -674,36 +773,47 @@ export default function App() {
               {/* Hero Command Console & 3-Step Horizon Summary */}
               <section
                 aria-label="Traffic Simulation Controls"
-                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5 relative overflow-hidden"
-                style={{
-                  backgroundImage: isDark
-                    ? 'radial-gradient(circle at 92% 0%, rgba(37, 99, 235, 0.14), transparent 46%), radial-gradient(circle at 10% 100%, rgba(16, 185, 129, 0.08), transparent 42%)'
-                    : 'radial-gradient(circle at 92% 0%, rgba(37, 99, 235, 0.07), transparent 46%), radial-gradient(circle at 10% 100%, rgba(16, 185, 129, 0.05), transparent 42%)',
-                }}
+                className="bg-[#0B172F] bg-gradient-to-br from-slate-900 via-[#0F1E3D] to-[#0A2B3F] text-white border border-slate-800 rounded-xl p-6 space-y-5 relative overflow-hidden shadow-lg shadow-slate-900/15"
               >
-                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-5">
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_90%_8%,rgba(56,189,248,0.24),transparent_46%),radial-gradient(circle_at_12%_95%,rgba(16,185,129,0.18),transparent_44%)]"
+                />
+                <div className="relative z-10 flex flex-col xl:flex-row xl:items-center justify-between gap-5">
                   <div className="space-y-1.5 min-w-0">
-                    <div className="text-xs font-mono tabular-nums text-blue-600 dark:text-blue-400 font-medium">
+                    <div className="text-xs font-mono tabular-nums text-sky-300 font-medium">
                       Smart Cloud Resource Monitoring &amp; Cost Optimization
                     </div>
-                    <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight [text-wrap:balance]">
+                    <h1 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight [text-wrap:balance]">
                       Elastic Cluster Operations &amp; Predictive Auto-Scaler
                     </h1>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    <p className="text-xs text-slate-300 font-mono tabular-nums">
                       Mode: {latestResource?.traffic_mode ?? 'Normal'} · Bounds: {scalingConfig.minServers}–{scalingConfig.maxServers} nodes · Scale-Up &gt;{scalingConfig.scaleUpHigh}% / Crit &gt;{scalingConfig.scaleUpCritical}% · ₹10/hr/node
                     </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-950/75 border border-slate-700/80">
+                      <button
+                        type="button"
+                        disabled={simulating}
+                        onClick={() => void runSimulation('quiet')}
+                        className={`px-2.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          latestResource?.traffic_mode === 'Quiet'
+                            ? 'bg-emerald-500 text-slate-950'
+                            : 'text-emerald-300 hover:bg-emerald-500/15'
+                        }`}
+                      >
+                        Quiet
+                      </button>
                       <button
                         type="button"
                         disabled={simulating}
                         onClick={() => void runSimulation('normal')}
-                        className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        className={`px-2.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                           latestResource?.traffic_mode === 'Normal'
-                            ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                            : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-900'
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'text-slate-200 hover:bg-white/10'
                         }`}
                       >
                         Normal
@@ -712,10 +822,10 @@ export default function App() {
                         type="button"
                         disabled={simulating}
                         onClick={() => void runSimulation('heavy')}
-                        className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        className={`px-2.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                           latestResource?.traffic_mode === 'Heavy'
-                            ? 'bg-amber-500 text-white'
-                            : 'text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/60'
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'text-amber-300 hover:bg-amber-500/15'
                         }`}
                       >
                         Heavy
@@ -724,10 +834,10 @@ export default function App() {
                         type="button"
                         disabled={simulating}
                         onClick={() => void runSimulation('peak')}
-                        className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        className={`px-2.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                           latestResource?.traffic_mode === 'Peak'
-                            ? 'bg-red-600 text-white'
-                            : 'text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/60'
+                            ? 'bg-rose-500 text-white'
+                            : 'text-rose-300 hover:bg-rose-500/15'
                         }`}
                       >
                         Peak
@@ -738,7 +848,7 @@ export default function App() {
                       type="button"
                       disabled={simulating}
                       onClick={() => void runSimulation('demo_peak')}
-                      className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      className="px-3.5 py-2 rounded-lg bg-gradient-to-r from-blue-500 to-cyan-500 hover:from-blue-600 hover:to-cyan-600 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 shadow-sm shadow-cyan-500/25 transition-all cursor-pointer"
                     >
                       Jury Demo (92% Peak)
                     </button>
@@ -746,17 +856,22 @@ export default function App() {
                       type="button"
                       disabled={savingSnapshot || !history}
                       onClick={() => void handleSaveSnapshot()}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-900/75 hover:bg-slate-800 text-slate-100 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                     >
-                      <Bookmark className="w-3.5 h-3.5" />
+                      <Bookmark className="w-3.5 h-3.5 text-sky-400" />
                       <span>{savingSnapshot ? 'Saving...' : 'Save Snapshot'}</span>
                     </button>
                     <button
                       type="button"
                       disabled={simulating}
-                      onClick={() => void runSimulation('reset_demo')}
+                      onClick={() => {
+                        setTrafficRunning(false);
+                        trafficTickRef.current = 0;
+                        setTrafficTick(0);
+                        void runSimulation('reset_demo');
+                      }}
                       title="Reset baseline to 45% CPU and 3 servers"
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-900/75 hover:bg-slate-800 text-slate-300 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>Reset</span>
@@ -765,41 +880,41 @@ export default function App() {
                 </div>
 
                 {/* Inline Telemetry & 3-Step Trajectory Strip */}
-                <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4 text-xs">
+                <div className="relative z-10 pt-4 border-t border-white/12 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs">
                   <div>
-                    <div className="text-slate-500 dark:text-slate-400">Active Workload</div>
-                    <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                    <div className="text-slate-400">Active Workload</div>
+                    <div className="font-mono tabular-nums font-semibold text-sky-200 mt-0.5 text-sm">
                       {(latestResource?.users_count ?? 340).toLocaleString()} users
                     </div>
                   </div>
                   <div>
-                    <div className="text-slate-500 dark:text-slate-400">Network I/O</div>
-                    <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                    <div className="text-slate-400">Network I/O</div>
+                    <div className="font-mono tabular-nums font-semibold text-cyan-200 mt-0.5 text-sm">
                       {(latestResource?.network_load ?? 280).toFixed(0)} Mbps
                     </div>
                   </div>
                   <div>
-                    <div className="text-slate-500 dark:text-slate-400">Headroom to High</div>
+                    <div className="text-slate-400">Headroom to High</div>
                     <div
-                      className={`font-mono tabular-nums font-semibold mt-0.5 ${
+                      className={`font-mono tabular-nums font-semibold mt-0.5 text-sm ${
                         scalingConfig.scaleUpHigh - cpuVal <= 10
-                          ? 'text-amber-700 dark:text-amber-400'
-                          : 'text-emerald-700 dark:text-emerald-400'
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
                       }`}
                     >
                       {(scalingConfig.scaleUpHigh - cpuVal).toFixed(1)}% margin
                     </div>
                   </div>
                   {proactiveForecast.steps.map((step) => (
-                    <div key={step.step}>
-                      <div className="text-slate-500 dark:text-slate-400">Forecast {step.label}</div>
+                    <div key={step.step} className="lg:border-l lg:border-white/12 lg:pl-4">
+                      <div className="text-slate-400">Forecast {step.label}</div>
                       <div
-                        className={`font-mono tabular-nums font-semibold mt-0.5 ${
+                        className={`font-mono tabular-nums font-semibold mt-0.5 text-sm ${
                           step.exceedsCritical
-                            ? 'text-red-600 dark:text-red-400'
+                            ? 'text-rose-300'
                             : step.exceedsHigh
-                              ? 'text-amber-700 dark:text-amber-400'
-                              : 'text-blue-600 dark:text-blue-400'
+                              ? 'text-amber-300'
+                              : 'text-sky-300'
                         }`}
                       >
                         {step.predictedCpu.toFixed(1)}%
@@ -810,24 +925,79 @@ export default function App() {
                 </div>
               </section>
 
+              {/* Live Artificial Traffic Generator & Automatic Server Shifting Grid */}
+              <ArtificialTrafficPanel
+                history={history}
+                scalingConfig={scalingConfig}
+                isRunning={trafficRunning}
+                simulating={simulating}
+                pattern={trafficPattern}
+                speedMs={trafficSpeedMs}
+                customIntensity={customIntensity}
+                currentIntensity={computeTargetIntensity(trafficPattern, trafficTick, customIntensity)}
+                tickCount={trafficTick}
+                onToggleRunning={() => {
+                  setTrafficRunning((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      triggerArtificialStep();
+                    }
+                    return next;
+                  });
+                }}
+                onPatternChange={(nextPattern) => {
+                  setTrafficPattern(nextPattern);
+                  trafficTickRef.current = 0;
+                  setTrafficTick(0);
+                }}
+                onSpeedChange={setTrafficSpeedMs}
+                onCustomIntensityChange={setCustomIntensity}
+                onTriggerStep={triggerArtificialStep}
+                onOpen3D={() => setActiveTab('cluster3d')}
+                scalePulse={scalePulse}
+              />
+
               {/* 6 Dashboard KPI Cards with Real Telemetry Sparklines */}
               <section
                 aria-label="Cluster KPI Summary"
                 className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4"
               >
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div
+                  key={`kpi-cpu-${scalePulse?.id ?? 'idle'}`}
+                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 ${
+                    cpuVal > scalingConfig.scaleUpHigh ? 'border-t-rose-500' : 'border-t-blue-500'
+                  } hover:border-slate-300 dark:hover:border-slate-700 transition-colors rounded-xl p-5 flex flex-col justify-between gap-3 shadow-xs ${
+                    scalePulse
+                      ? scalePulse.direction === 'up'
+                        ? 'animate-telemetry-pulse-up border-blue-400 dark:border-blue-600'
+                        : 'animate-telemetry-pulse-down border-emerald-400 dark:border-emerald-600'
+                      : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">CPU Usage</div>
-                      <div className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1">
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">CPU Usage</div>
+                      <div
+                        className={`font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1 ${
+                          scalePulse ? 'animate-counter-pop' : ''
+                        }`}
+                      >
                         {cpuVal.toFixed(1)}%
                       </div>
                     </div>
-                    <Cpu className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <div
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ring-1 ${
+                        cpuVal > scalingConfig.scaleUpHigh
+                          ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 ring-rose-200/80 dark:ring-rose-800/60'
+                          : 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 ring-blue-200/80 dark:ring-blue-800/60'
+                      }`}
+                    >
+                      <Cpu className="w-4 h-4" />
+                    </div>
                   </div>
                   <OverviewSparkline
                     values={cpuSeries}
-                    strokeColor={cpuVal > scalingConfig.scaleUpHigh ? '#DC2626' : '#2563EB'}
+                    strokeColor={cpuVal > scalingConfig.scaleUpHigh ? '#E11D48' : '#2563EB'}
                     ariaLabel="CPU usage trend sparkline"
                   />
                   <div className="flex items-center justify-between text-xs">
@@ -838,15 +1008,31 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div
+                  key={`kpi-ram-${scalePulse?.id ?? 'idle'}`}
+                  style={scalePulse ? {animationDelay: '45ms'} : undefined}
+                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 border-t-teal-500 hover:border-slate-300 dark:hover:border-slate-700 transition-colors rounded-xl p-5 flex flex-col justify-between gap-3 shadow-xs ${
+                    scalePulse
+                      ? scalePulse.direction === 'up'
+                        ? 'animate-telemetry-pulse-up border-blue-400 dark:border-blue-600'
+                        : 'animate-telemetry-pulse-down border-emerald-400 dark:border-emerald-600'
+                      : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">RAM Usage</div>
-                      <div className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1">
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">RAM Usage</div>
+                      <div
+                        className={`font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1 ${
+                          scalePulse ? 'animate-counter-pop' : ''
+                        }`}
+                      >
                         {ramVal.toFixed(1)}%
                       </div>
                     </div>
-                    <Activity className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <div className="w-8 h-8 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-600 dark:text-teal-400 ring-1 ring-teal-200/80 dark:ring-teal-800/60 flex items-center justify-center shrink-0">
+                      <Activity className="w-4 h-4" />
+                    </div>
                   </div>
                   <OverviewSparkline
                     values={ramSeries}
@@ -855,46 +1041,102 @@ export default function App() {
                   />
                   <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     <span>{latestResource?.users_count ?? 0} users</span>
-                    <span>{ramDelta >= 0 ? `+${ramDelta.toFixed(1)}` : ramDelta.toFixed(1)}%</span>
+                    <span className="text-teal-700 dark:text-teal-400 font-medium">
+                      {ramDelta >= 0 ? `+${ramDelta.toFixed(1)}` : ramDelta.toFixed(1)}%
+                    </span>
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div
+                  key={`kpi-storage-${scalePulse?.id ?? 'idle'}`}
+                  style={scalePulse ? {animationDelay: '90ms'} : undefined}
+                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 border-t-indigo-500 hover:border-slate-300 dark:hover:border-slate-700 transition-colors rounded-xl p-5 flex flex-col justify-between gap-3 shadow-xs ${
+                    scalePulse
+                      ? scalePulse.direction === 'up'
+                        ? 'animate-telemetry-pulse-up border-blue-400 dark:border-blue-600'
+                        : 'animate-telemetry-pulse-down border-emerald-400 dark:border-emerald-600'
+                      : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Storage Usage</div>
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Storage Usage</div>
                       <div className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1">
                         {storageVal.toFixed(1)}%
                       </div>
                     </div>
-                    <HardDrive className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <div className="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 ring-1 ring-indigo-200/80 dark:ring-indigo-800/60 flex items-center justify-center shrink-0">
+                      <HardDrive className="w-4 h-4" />
+                    </div>
                   </div>
                   <OverviewSparkline
                     values={storageSeries}
-                    strokeColor={isDark ? '#94A3B8' : '#475569'}
+                    strokeColor={isDark ? '#818CF8' : '#4F46E5'}
                     ariaLabel="Storage utilization sparkline"
                   />
                   <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     <span>Volume I/O</span>
-                    <span>{(latestResource?.network_load ?? 0).toFixed(0)} Mbps</span>
+                    <span className="text-indigo-700 dark:text-indigo-400 font-medium">
+                      {(latestResource?.network_load ?? 0).toFixed(0)} Mbps
+                    </span>
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div
+                  key={`kpi-servers-${scalePulse?.id ?? 'idle'}`}
+                  className={`bg-white dark:bg-slate-900 border border-t-2 rounded-xl p-5 flex flex-col justify-between gap-3 transition-colors shadow-xs ${
+                    scalePulse
+                      ? scalePulse.direction === 'up'
+                        ? 'animate-card-pulse-up border-blue-500 dark:border-blue-500 border-t-blue-500'
+                        : 'animate-card-pulse-down border-emerald-500 dark:border-emerald-500 border-t-emerald-500'
+                      : 'border-slate-200 dark:border-slate-800 border-t-sky-500 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Active Servers</div>
-                      <div className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1">
-                        {activeServersVal}
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Active Servers</div>
+                      <div className="flex items-baseline gap-2 mt-1">
+                        <span
+                          className={`font-mono tabular-nums text-2xl font-bold ${
+                            scalePulse
+                              ? scalePulse.direction === 'up'
+                                ? 'animate-counter-pop text-blue-600 dark:text-blue-400'
+                                : 'animate-counter-pop text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {activeServersVal}
+                        </span>
+                        {scalePulse && (
+                          <span
+                            className={`font-mono tabular-nums text-xs font-bold ${
+                              scalePulse.direction === 'up'
+                                ? 'text-blue-600 dark:text-blue-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {scalePulse.delta > 0 ? `+${scalePulse.delta}` : scalePulse.delta}
+                          </span>
+                        )}
                       </div>
                     </div>
-                    <Server className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <div
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ring-1 transition-transform duration-300 ${
+                        scalePulse
+                          ? scalePulse.direction === 'up'
+                            ? 'bg-blue-100 dark:bg-blue-950/70 text-blue-600 dark:text-blue-400 ring-blue-300 dark:ring-blue-700 scale-110'
+                            : 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400 ring-emerald-300 dark:ring-emerald-700 scale-95'
+                          : 'bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 ring-sky-200/80 dark:ring-sky-800/60'
+                      }`}
+                    >
+                      <Server className="w-4 h-4" />
+                    </div>
                   </div>
                   <OverviewSparkline
                     values={serverSeries}
                     min={0}
                     max={scalingConfig.maxServers}
-                    strokeColor="#2563EB"
+                    strokeColor="#0284C7"
                     ariaLabel="Active servers trend sparkline"
                   />
                   <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -907,15 +1149,31 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div
+                  key={`kpi-cost-${scalePulse?.id ?? 'idle'}`}
+                  style={scalePulse ? {animationDelay: '135ms'} : undefined}
+                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 border-t-emerald-500 hover:border-slate-300 dark:hover:border-slate-700 transition-colors rounded-xl p-5 flex flex-col justify-between gap-3 shadow-xs ${
+                    scalePulse
+                      ? scalePulse.direction === 'up'
+                        ? 'animate-telemetry-pulse-up border-blue-400 dark:border-blue-600'
+                        : 'animate-telemetry-pulse-down border-emerald-400 dark:border-emerald-600'
+                      : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Current Cost</div>
-                      <div className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1">
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Current Cost</div>
+                      <div
+                        className={`font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white mt-1 ${
+                          scalePulse ? 'animate-counter-pop' : ''
+                        }`}
+                      >
                         ₹{(latestCost?.hourly_cost ?? 30).toFixed(0)}/hr
                       </div>
                     </div>
-                    <IndianRupee className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 ring-1 ring-emerald-200/80 dark:ring-emerald-800/60 flex items-center justify-center shrink-0">
+                      <IndianRupee className="w-4 h-4" />
+                    </div>
                   </div>
                   <OverviewSparkline
                     values={costSeries}
@@ -925,7 +1183,7 @@ export default function App() {
                     ariaLabel="Hourly cluster cost sparkline"
                   />
                   <div className="flex items-center justify-between text-xs font-mono tabular-nums">
-                    <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
                       -₹{(latestCost?.cost_saved_daily ?? 0).toFixed(0)}/d
                     </span>
                     <span className="text-slate-500 dark:text-slate-400">
@@ -934,31 +1192,47 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
+                <div
+                  key={`kpi-pred-${scalePulse?.id ?? 'idle'}`}
+                  style={scalePulse ? {animationDelay: '180ms'} : undefined}
+                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 ${
+                    proactiveForecast.breachDetected ? 'border-t-amber-500' : 'border-t-cyan-500'
+                  } hover:border-slate-300 dark:hover:border-slate-700 transition-colors rounded-xl p-5 flex flex-col justify-between gap-3 shadow-xs ${
+                    scalePulse
+                      ? scalePulse.direction === 'up'
+                        ? 'animate-telemetry-pulse-up border-blue-400 dark:border-blue-600'
+                        : 'animate-telemetry-pulse-down border-emerald-400 dark:border-emerald-600'
+                      : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Predicted CPU</div>
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Predicted CPU</div>
                       <div
                         className={`font-mono tabular-nums text-2xl font-bold mt-1 ${
+                          scalePulse ? 'animate-counter-pop ' : ''
+                        }${
                           proactiveForecast.breachDetected
                             ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-blue-600 dark:text-blue-400'
+                            : 'text-cyan-700 dark:text-cyan-400'
                         }`}
                       >
                         {predictedCpuVal.toFixed(1)}%
                       </div>
                     </div>
-                    <TrendingUp
-                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    <div
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ring-1 ${
                         proactiveForecast.breachDetected
-                          ? 'text-amber-600 dark:text-amber-400'
-                          : 'text-blue-600 dark:text-blue-400'
+                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 ring-amber-200/80 dark:ring-amber-800/60'
+                          : 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-600 dark:text-cyan-400 ring-cyan-200/80 dark:ring-cyan-800/60'
                       }`}
-                    />
+                    >
+                      <TrendingUp className="w-4 h-4" />
+                    </div>
                   </div>
                   <OverviewSparkline
                     values={predSeries}
-                    strokeColor={proactiveForecast.breachDetected ? '#D97706' : '#2563EB'}
+                    strokeColor={proactiveForecast.breachDetected ? '#D97706' : '#0891B2'}
                     ariaLabel="Predicted CPU trend sparkline"
                   />
                   <div
@@ -977,7 +1251,7 @@ export default function App() {
 
               {/* Asymmetric Insights Row: Cost + AI Decisions (7 cols) / Scaling Ledger + Cloud Snapshots (5 cols) */}
               <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+                <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 border-t-blue-500 rounded-xl p-6 space-y-5 shadow-xs">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div>
                       <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
@@ -987,7 +1261,7 @@ export default function App() {
                         Elastic provisioning vs. fixed peak fleet allocation
                       </p>
                     </div>
-                    <span className="text-xs font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                    <span className="text-xs font-mono tabular-nums font-semibold text-blue-700 dark:text-sky-300">
                       Action: {latestScaling?.action ?? 'HOLD'}
                     </span>
                   </div>
@@ -1002,48 +1276,50 @@ export default function App() {
                         {(latestCost?.savings_percent ?? 0).toFixed(1)}% saved
                       </span>
                     </div>
-                    <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+                    <div className="h-3 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex p-0.5 gap-0.5">
                       <div
-                        className="h-full bg-blue-600 transition-all duration-300"
+                        className="h-full rounded-l-full bg-gradient-to-r from-blue-600 to-cyan-500 transition-all duration-300"
                         style={{width: `${Math.min(100, Math.max(4, costBarPct))}%`}}
                         title={`Elastic spend: ₹${optimizedDaily}/day`}
                       />
                       <div
-                        className="h-full bg-emerald-500/80 transition-all duration-300"
+                        className="h-full rounded-r-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
                         style={{width: `${Math.max(0, 100 - Math.min(100, Math.max(4, costBarPct)))}%`}}
                         title={`Daily savings: ₹${(latestCost?.cost_saved_daily ?? 0).toFixed(0)}/day`}
                       />
                     </div>
                     <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      <span>Elastic Spend: ₹{optimizedDaily.toLocaleString()}/day</span>
-                      <span className="text-emerald-700 dark:text-emerald-400">
+                      <span className="text-blue-700 dark:text-sky-400 font-medium">
+                        Elastic Spend: ₹{optimizedDaily.toLocaleString()}/day
+                      </span>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">
                         Avoided Waste: ₹{(latestCost?.cost_saved_daily ?? 0).toLocaleString()}/day
                       </span>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
-                    <div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
+                    <div className="rounded-lg bg-slate-50/80 dark:bg-slate-950/50 border border-slate-200/70 dark:border-slate-800 p-3">
                       <div className="text-xs text-slate-500 dark:text-slate-400">Daily Cost</div>
                       <div className="font-mono tabular-nums font-bold text-slate-900 dark:text-white text-base mt-0.5">
                         ₹{optimizedDaily.toLocaleString()}
                       </div>
                     </div>
-                    <div>
+                    <div className="rounded-lg bg-slate-50/80 dark:bg-slate-950/50 border border-slate-200/70 dark:border-slate-800 p-3">
                       <div className="text-xs text-slate-500 dark:text-slate-400">Monthly Proj.</div>
                       <div className="font-mono tabular-nums font-bold text-slate-900 dark:text-white text-base mt-0.5">
                         ₹{(latestCost?.monthly_cost ?? 0).toLocaleString()}
                       </div>
                     </div>
-                    <div>
+                    <div className="rounded-lg bg-slate-50/80 dark:bg-slate-950/50 border border-slate-200/70 dark:border-slate-800 p-3">
                       <div className="text-xs text-slate-500 dark:text-slate-400">Static Peak</div>
                       <div className="font-mono tabular-nums font-semibold text-slate-600 dark:text-slate-400 text-base mt-0.5">
                         ₹{staticDailyBaseline.toLocaleString()}
                       </div>
                     </div>
-                    <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Daily Saved</div>
-                      <div className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400 text-base mt-0.5">
+                    <div className="rounded-lg bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/60 p-3">
+                      <div className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">Daily Saved</div>
+                      <div className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 text-base mt-0.5">
                         ₹{(latestCost?.cost_saved_daily ?? 0).toLocaleString()}
                       </div>
                     </div>
@@ -1088,7 +1364,7 @@ export default function App() {
                         type="button"
                         disabled={benchmarkLoading}
                         onClick={() => void handleFetchBenchmark('search')}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100/70 dark:hover:bg-blue-900/50 disabled:opacity-50 text-xs font-semibold text-blue-700 dark:text-blue-300 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                       >
                         <Globe className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                         <span>{benchmarkLoading ? 'Searching Web...' : benchmark ? 'Refresh Benchmark' : 'Compare Live Rates'}</span>
@@ -1142,7 +1418,7 @@ export default function App() {
                 </div>
 
                 {/* Recent Scaling Ledger + Saved Cloud Snapshots */}
-                <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col justify-between gap-5">
+                <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 border-t-2 border-t-emerald-500 rounded-xl p-6 flex flex-col justify-between gap-5 shadow-xs">
                   <div className="space-y-5">
                     {/* Recent Scaling Ledger */}
                     <div>
@@ -1245,7 +1521,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('cluster3d')}
-                      className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+                      className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/35 hover:bg-blue-100/70 dark:hover:bg-blue-900/45 text-xs font-semibold text-blue-800 dark:text-blue-200 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <Box className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
                       <span>3D Twin</span>
@@ -1253,7 +1529,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('ml')}
-                      className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+                      className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/35 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/45 text-xs font-semibold text-emerald-800 dark:text-emerald-200 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       <span>Thresholds</span>
@@ -1261,7 +1537,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('assistant')}
-                      className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-xs font-semibold text-white transition-colors whitespace-nowrap cursor-pointer"
+                      className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 text-xs font-semibold text-white shadow-xs transition-all whitespace-nowrap cursor-pointer"
                     >
                       <MessageSquareText className="w-3.5 h-3.5 shrink-0" />
                       <span>Ask AI</span>
@@ -1287,6 +1563,16 @@ export default function App() {
               scalingConfig={scalingConfig}
               onSimulate={(mode) => void runSimulation(mode)}
               simulating={simulating}
+              trafficRunning={trafficRunning}
+              onToggleTraffic={() => {
+                setTrafficRunning((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    triggerArtificialStep();
+                  }
+                  return next;
+                });
+              }}
             />
           )}
 

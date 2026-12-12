@@ -22,6 +22,7 @@ interface AlertRuleBuilderProps {
   token: string;
   getFreshToken?: () => Promise<string | null>;
   userEmail: string;
+  refreshSignal?: number;
 }
 
 const COOLDOWN_OPTIONS = [
@@ -36,6 +37,7 @@ export function AlertRuleBuilder({
   token,
   getFreshToken,
   userEmail,
+  refreshSignal = 0,
 }: AlertRuleBuilderProps) {
   const [rules, setRules] = useState<AlertRuleItem[]>([]);
   const [deliveries, setDeliveries] = useState<AlertDeliveryItem[]>([]);
@@ -75,7 +77,13 @@ export function AlertRuleBuilder({
         setErrorMsg(data.error || 'Failed to load custom alert rules.');
         return;
       }
-      if (Array.isArray(data.rules)) setRules(data.rules);
+      if (Array.isArray(data.rules)) {
+        setRules(
+          (data.rules as AlertRuleItem[]).filter(
+            (r) => r.channel === 'email' || r.channel === 'webhook',
+          ),
+        );
+      }
       if (Array.isArray(data.deliveries)) setDeliveries(data.deliveries);
     } catch {
       setErrorMsg('Network error loading custom alert rules.');
@@ -86,7 +94,7 @@ export function AlertRuleBuilder({
 
   useEffect(() => {
     void loadRulesAndDeliveries();
-  }, [loadRulesAndDeliveries]);
+  }, [loadRulesAndDeliveries, refreshSignal]);
 
   function resetForm(nextChannel?: AlertRuleChannel) {
     const ch = nextChannel ?? 'email';

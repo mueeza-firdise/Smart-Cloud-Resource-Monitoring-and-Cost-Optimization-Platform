@@ -185,7 +185,7 @@ export interface DocumentAnalysisItem {
 }
 
 export type AlertRuleMetric = 'cpu' | 'ram';
-export type AlertRuleChannel = 'email' | 'webhook';
+export type AlertRuleChannel = 'email' | 'webhook' | 'slack' | 'pagerduty';
 export type AlertDeliveryStatus = 'delivered' | 'recorded' | 'failed';
 
 export interface AlertRuleItem {
@@ -215,4 +215,8 @@ export interface AlertDeliveryItem {
   responseDetail: string;
   createdAt: string;
 }
+
+export type SimulationMode = 'quiet' | 'normal' | 'heavy' | 'peak' | 'demo_peak' | 'reset_demo' | 'artificial';
+export type ArtificialTrafficPattern = 'wave' | 'surge' | 'drain' | 'custom';
+
 
