@@ -1,5 +1,10 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {onIdTokenChanged, signOut, type User} from 'firebase/auth';
+import {
+  onIdTokenChanged,
+  sendEmailVerification,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   Activity,
   AlertTriangle,
@@ -184,10 +189,24 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
+  const syncedProfileUidRef = useRef<string | null>(null);
+
   useEffect(() => {
     const unsubscribe = onIdTokenChanged(auth, async (fbUser) => {
       if (!fbUser) {
+        syncedProfileUidRef.current = null;
         setFirebaseUser(null);
+        setToken(null);
+        setUser(null);
+        setHistory(null);
+        setPresets([]);
+        setSnapshots([]);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!fbUser.emailVerified) {
+        setFirebaseUser(fbUser);
         setToken(null);
         setUser(null);
         setHistory(null);
@@ -210,10 +229,15 @@ export default function App() {
           role: 'Cloud Architect',
           photoURL: fbUser.photoURL,
         });
-        await ensureUserProfile(fbUser);
+        if (syncedProfileUidRef.current !== fbUser.uid) {
+          syncedProfileUidRef.current = fbUser.uid;
+          ensureUserProfile(fbUser).catch((profileErr: unknown) => {
+            console.warn('Cloud user profile sync deferred:', profileErr);
+          });
+        }
       } catch (err: unknown) {
         setAuthError(
-          err instanceof Error ? err.message : 'Unable to initialize cloud user profile.',
+          err instanceof Error ? err.message : 'Unable to initialize cloud authentication session.',
         );
       } finally {
         setAuthReady(true);
@@ -225,11 +249,23 @@ export default function App() {
 
   const fetchTelemetry = useCallback(async (authToken: string) => {
     try {
-      const res = await fetch('/api/telemetry', {
+      let res = await fetch('/api/telemetry', {
         headers: {Authorization: `Bearer ${authToken}`},
       });
+      if (res.status === 401 && auth.currentUser) {
+        try {
+          const refreshed = await auth.currentUser.getIdToken(true);
+          setToken(refreshed);
+          res = await fetch('/api/telemetry', {
+            headers: {Authorization: `Bearer ${refreshed}`},
+          });
+        } catch {
+          // fall through to sign-out
+        }
+      }
       if (res.status === 401) {
-        setAuthError('Session expired. Please sign in again.');
+        setAuthError('Session expired or invalid. Please sign in with Google again.');
+        await signOut(auth).catch(() => {});
         return;
       }
       const data = await res.json();
@@ -475,6 +511,44 @@ export default function App() {
     await signOut(auth);
   }
 
+  async function handleCheckEmailVerified(): Promise<boolean> {
+    if (!auth.currentUser) return false;
+    await auth.currentUser.reload();
+    if (!auth.currentUser.emailVerified) {
+      return false;
+    }
+    const freshToken = await auth.currentUser.getIdToken(true);
+    setFirebaseUser(auth.currentUser);
+    setToken(freshToken);
+    setUser({
+      id: 0,
+      uid: auth.currentUser.uid,
+      email: auth.currentUser.email || '',
+      displayName:
+        auth.currentUser.displayName ||
+        auth.currentUser.email?.split('@')[0] ||
+        'Cloud Operator',
+      role: 'Cloud Architect',
+      photoURL: auth.currentUser.photoURL,
+    });
+    if (syncedProfileUidRef.current !== auth.currentUser.uid) {
+      syncedProfileUidRef.current = auth.currentUser.uid;
+      ensureUserProfile(auth.currentUser).catch((profileErr: unknown) => {
+        console.warn('Cloud user profile sync deferred:', profileErr);
+      });
+    }
+    return true;
+  }
+
+  async function handleResendVerification() {
+    if (!auth.currentUser) return;
+    await sendEmailVerification(auth.currentUser);
+  }
+
+  async function handleCancelVerification() {
+    await signOut(auth);
+  }
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
@@ -482,6 +556,18 @@ export default function App() {
           Initializing CloudScale ML workspace...
         </div>
       </div>
+    );
+  }
+
+  if (firebaseUser && !firebaseUser.emailVerified) {
+    return (
+      <LoginView
+        authError={authError}
+        unverifiedEmail={firebaseUser.email || 'your email'}
+        onCheckEmailVerified={handleCheckEmailVerified}
+        onResendVerification={handleResendVerification}
+        onCancelVerification={handleCancelVerification}
+      />
     );
   }
 

@@ -18,6 +18,16 @@ export const users = pgTable('users', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const authUsernames = pgTable('auth_usernames', {
+  id: serial('id').primaryKey(),
+  uid: text('uid').notNull().unique(),
+  username: text('username').notNull().unique(),
+  displayName: text('display_name').notNull(),
+  email: text('email').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const resourceLogs = pgTable('resource_logs', {
   id: serial('id').primaryKey(),
   userId: integer('user_id')

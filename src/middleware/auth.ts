@@ -74,3 +74,40 @@ export const requireAuth = async (
     res.status(401).json({error: 'Unauthorized: Invalid or expired session token.'});
   }
 };
+
+export const requireFirebaseUserAllowUnverified = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({error: 'Unauthorized: Missing bearer token.'});
+    return;
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length > 8192) {
+    res.status(401).json({error: 'Unauthorized: Invalid bearer token.'});
+    return;
+  }
+
+  try {
+    const decodedToken = await adminAuth.verifyIdToken(token);
+    if (!VALID_UID_REGEX.test(decodedToken.uid)) {
+      res.status(401).json({error: 'Unauthorized: Invalid account identifier.'});
+      return;
+    }
+    if (typeof decodedToken.email !== 'string' || !decodedToken.email.trim()) {
+      res.status(400).json({error: 'Account email is missing.'});
+      return;
+    }
+    req.user = decodedToken;
+    next();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Token verification failed';
+    console.error('Unverified-allowed auth check rejected request:', reason);
+    res.status(401).json({error: 'Unauthorized: Invalid or expired session token.'});
+  }
+};
+

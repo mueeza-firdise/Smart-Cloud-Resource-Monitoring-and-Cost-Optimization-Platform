@@ -48,7 +48,18 @@ import {
   updateAlertRule,
   updateUserScalingConfig,
 } from './src/db/cloudRepo.ts';
-import {requireAuth, type AuthRequest} from './src/middleware/auth.ts';
+import {
+  getUserByUsername,
+  isUsernameAvailable,
+  normalizeUsername,
+  registerUsernameForUser,
+} from './src/db/users.ts';
+import {
+  requireAuth,
+  requireFirebaseUserAllowUnverified,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import firebaseConfig from './firebase-applet-config.json' with {type: 'json'};
 
 const PORT = Number(process.env.PORT || 3000);
 const PROJECT_ROOT = path.resolve(process.cwd(), 'project');
@@ -118,9 +129,186 @@ async function startServer() {
     keyPrefix: 'sim_ops',
     keyBy: 'userOrIp',
   });
+  const authLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    maxRequests: 20,
+    keyPrefix: 'auth_ops',
+    keyBy: 'ip',
+  });
 
   app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
     res.json({user: req.dbUser});
+  });
+
+  app.get('/api/auth/check-username', authLimiter, async (req, res) => {
+    try {
+      const raw = String(req.query.username || '');
+      const normalized = normalizeUsername(raw);
+      if (!normalized) {
+        res.json({valid: false, available: false});
+        return;
+      }
+      const available = await isUsernameAvailable(normalized);
+      res.json({valid: true, available});
+    } catch (error) {
+      console.error('Username availability check failed:', error);
+      res.status(500).json({error: 'Unable to verify username availability.'});
+    }
+  });
+
+  app.post(
+    '/api/auth/register-username',
+    authLimiter,
+    requireFirebaseUserAllowUnverified,
+    async (req: AuthRequest, res) => {
+      try {
+        const rawUsername = typeof req.body?.username === 'string' ? req.body.username : '';
+        const email = String(req.user?.email || '').trim().slice(0, 254);
+        const result = await registerUsernameForUser(req.user!.uid, email, rawUsername);
+        if (!result.ok) {
+          res.status(result.status).json({error: result.reason});
+          return;
+        }
+        res.json({
+          username: result.username,
+          displayName: result.displayName,
+        });
+      } catch (error) {
+        console.error('Register username failed:', error);
+        res.status(500).json({error: 'Unable to save username.'});
+      }
+    },
+  );
+
+  app.post('/api/auth/username-signin', authLimiter, async (req, res) => {
+    try {
+      const rawUsername = typeof req.body?.username === 'string' ? req.body.username : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      const normalized = normalizeUsername(rawUsername);
+      if (!normalized || !password || password.length > 256) {
+        res.status(401).json({error: 'Invalid username or password.'});
+        return;
+      }
+
+      const record = await getUserByUsername(normalized);
+      if (!record) {
+        res.status(401).json({error: 'Invalid username or password.'});
+        return;
+      }
+
+      const verifyRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            email: record.email,
+            password,
+            returnSecureToken: false,
+          }),
+        },
+      );
+
+      if (!verifyRes.ok) {
+        const errBody = (await verifyRes.json().catch(() => ({}))) as {
+          error?: {message?: string};
+        };
+        const code = String(errBody?.error?.message || '');
+        if (code.includes('OPERATION_NOT_ALLOWED')) {
+          res.status(400).json({
+            code: 'auth/operation-not-allowed',
+            error:
+              'Email/Password sign-in is not enabled yet in Firebase Console. Enable Email/Password under Authentication -> Sign-in method.',
+          });
+          return;
+        }
+        if (code.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+          res.status(429).json({
+            error: 'Too many failed sign-in attempts. Please wait a few minutes or reset your password.',
+          });
+          return;
+        }
+        if (code.includes('USER_DISABLED')) {
+          res.status(403).json({error: 'This account has been disabled.'});
+          return;
+        }
+        res.status(401).json({error: 'Invalid username or password.'});
+        return;
+      }
+
+      res.json({email: record.email});
+    } catch (error) {
+      console.error('Username sign-in failed:', error);
+      res.status(500).json({error: 'Authentication service unavailable. Please retry.'});
+    }
+  });
+
+  app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
+    try {
+      const identifier =
+        typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+      if (!identifier || identifier.length > 254) {
+        res.status(400).json({error: 'Enter your username or email address.'});
+        return;
+      }
+
+      let targetEmail: string | null = null;
+      if (identifier.includes('@')) {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(identifier)) {
+          res.status(400).json({error: 'Enter a valid email address or username.'});
+          return;
+        }
+        targetEmail = identifier.toLowerCase();
+      } else {
+        const record = await getUserByUsername(identifier);
+        targetEmail = record?.email ?? null;
+      }
+
+      if (targetEmail) {
+        const resetRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+          {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              requestType: 'PASSWORD_RESET',
+              email: targetEmail,
+            }),
+          },
+        );
+        if (!resetRes.ok) {
+          const errBody = (await resetRes.json().catch(() => ({}))) as {
+            error?: {message?: string};
+          };
+          const code = String(errBody?.error?.message || '');
+          if (code.includes('OPERATION_NOT_ALLOWED')) {
+            res.status(400).json({
+              code: 'auth/operation-not-allowed',
+              error:
+                'Email/Password authentication is not enabled yet in Firebase Console. Enable it under Authentication -> Sign-in method.',
+            });
+            return;
+          }
+          if (code.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+            res.status(429).json({
+              error: 'Too many reset requests. Please wait a few minutes and try again.',
+            });
+            return;
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        message:
+          'If an account matches that username or email, a password reset link has been sent to its registered inbox.',
+      });
+    } catch (error) {
+      console.error('Forgot password request failed:', error);
+      res.status(500).json({error: 'Unable to process password reset request.'});
+    }
   });
 
   app.get('/api/telemetry', requireAuth, async (req: AuthRequest, res) => {
